@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>StudioCheck — Find Your Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <p class="eyebrow">100% Client-Side · No API Required</p>
+      <h1>StudioCheck</h1>
+      <p class="subtitle">Upload a photo of the attendance screen and enter your ID to see your studio and queue order.</p>
+    </header>
+
+    <section class="card" aria-labelledby="form-heading">
+      <h2 id="form-heading" class="visually-hidden">Check your studio</h2>
+
+      <form id="check-form" novalidate>
+        <div class="field">
+          <label for="user-id">ID to look up <span aria-hidden="true">*</span></label>
+          <input
+            type="text"
+            id="user-id"
+            name="id"
+            inputmode="numeric"
+            pattern="\d{2,8}"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            enterkeyhint="go"
+            placeholder="e.g. 14164"
+            aria-describedby="id-help id-error"
+            required
+          >
+          <span id="id-help" class="hint">Enter the 3–5 digit numeric ID shown on the board.</span>
+          <span id="id-error" class="field-error" role="alert" hidden></span>
+        </div>
+
+        <div class="field">
+          <label for="photo-input">Attendance screen photo <span aria-hidden="true">*</span></label>
+          <div id="dropzone" class="dropzone">
+            <input
+              type="file"
+              id="photo-input"
+              name="photo"
+              accept="image/*"
+              class="visually-hidden"
+              aria-describedby="photo-help photo-error"
+              required
+            >
+            <label for="photo-input" class="dropzone-label">
+              <span class="dropzone-icon" aria-hidden="true">&#128247;</span>
+              <span class="dropzone-title" id="file-name">Choose a photo or drag it here</span>
+              <span class="dropzone-sub">Processed locally in your browser — never uploaded</span>
+            </label>
+          </div>
+          <span id="photo-help" class="hint">Photos are enhanced in-browser for glare and contrast before reading.</span>
+          <span id="photo-error" class="field-error" role="alert" hidden></span>
+        </div>
+
+        <div class="options-row">
+          <div class="checkbox-field">
+            <input type="checkbox" id="enhance-toggle" name="enhance" checked>
+            <label for="enhance-toggle">Enhance contrast &amp; sharpness (recommended for glare/angles)</label>
+          </div>
+        </div>
+
+        <div id="preview-wrap" class="preview-wrap" hidden>
+          <div class="preview-header">
+            <span class="preview-label">Preview <span id="preview-meta" class="preview-meta"></span></span>
+            <button type="button" id="clear-photo" class="link-btn">Remove</button>
+          </div>
+          <img id="preview-img" class="preview-img" alt="Preview of uploaded attendance screen">
+        </div>
+
+        <button type="submit" id="submit-btn" class="primary-btn">
+          <span class="btn-text">Check Studio</span>
+        </button>
+
+        <p id="status-text" class="status-text" aria-live="polite" hidden></p>
+      </form>
+    </section>
+
+    <section id="result-section" class="result-card" aria-live="polite" hidden></section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

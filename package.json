@@ -1,0 +1,13 @@
+{
+  "name": "studiocheck",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lightweight visual studio attendance checker hosted on Cloudflare Workers",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

@@ -1,0 +1,916 @@
+const form = document.getElementById("check-form");
+const idInput = document.getElementById("user-id");
+const idError = document.getElementById("id-error");
+const photoInput = document.getElementById("photo-input");
+const photoError = document.getElementById("photo-error");
+const dropzone = document.getElementById("dropzone");
+const fileNameEl = document.getElementById("file-name");
+const enhanceToggle = document.getElementById("enhance-toggle");
+const previewWrap = document.getElementById("preview-wrap");
+const previewImg = document.getElementById("preview-img");
+const previewMeta = document.getElementById("preview-meta");
+const clearPhotoBtn = document.getElementById("clear-photo");
+const submitBtn = document.getElementById("submit-btn");
+const statusText = document.getElementById("status-text");
+const resultSection = document.getElementById("result-section");
+
+let selectedFile = null;
+let previewObjectUrl = null;
+let idTouched = false;
+let ocrWorker = null;
+
+function ordinal(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return String(n);
+  const mod100 = num % 100;
+  if (mod100 >= 11 && mod100 <= 13) return `${num}th`;
+  switch (num % 10) {
+    case 1:
+      return `${num}st`;
+    case 2:
+      return `${num}nd`;
+    case 3:
+      return `${num}rd`;
+    default:
+      return `${num}th`;
+  }
+}
+
+function setStatus(msg) {
+  if (!msg) {
+    statusText.hidden = true;
+    statusText.textContent = "";
+    return;
+  }
+  statusText.hidden = false;
+  statusText.textContent = msg;
+}
+
+function setFieldError(input, errorEl, message) {
+  if (message) {
+    input.setAttribute("aria-invalid", "true");
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  } else {
+    input.removeAttribute("aria-invalid");
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
+}
+
+function validateId() {
+  const val = idInput.value.trim();
+  if (!val) {
+    setFieldError(idInput, idError, "Please enter your numeric ID.");
+    return false;
+  }
+  if (!/^\d{2,8}$/.test(val)) {
+    setFieldError(idInput, idError, "ID must be 2 to 8 digits (numbers only).");
+    return false;
+  }
+  setFieldError(idInput, idError, "");
+  return true;
+}
+
+function validatePhoto() {
+  if (!selectedFile) {
+    setFieldError(photoInput, photoError, "Please select or drop a photo first.");
+    return false;
+  }
+  if (!selectedFile.type.startsWith("image/")) {
+    setFieldError(photoInput, photoError, "File must be an image (JPG, PNG, or WebP).");
+    return false;
+  }
+  setFieldError(photoInput, photoError, "");
+  return true;
+}
+
+/**
+ * 1st-99th percentile contrast stretch + mild 3x3 unsharp-mask sharpening
+ * to improve readability of small IDs under glare or low-contrast angles.
+ */
+function enhanceImageData(ctx, width, height) {
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const src = imgData.data;
+  const out = new Uint8ClampedArray(src.length);
+
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < src.length; i += 4) {
+    const lum = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
+    hist[lum]++;
+  }
+  const totalPixels = width * height;
+  const lowTarget = totalPixels * 0.01;
+  const highTarget = totalPixels * 0.99;
+
+  let acc = 0;
+  let minLum = 0;
+  let maxLum = 255;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= lowTarget) {
+      minLum = i;
+      break;
+    }
+  }
+  acc = 0;
+  for (let i = 255; i >= 0; i--) {
+    acc += hist[i];
+    if (acc >= totalPixels - highTarget) {
+      maxLum = i;
+      break;
+    }
+  }
+
+  const range = Math.max(32, maxLum - minLum);
+  const scale = 255 / range;
+
+  const stretched = new Uint8ClampedArray(src.length);
+  for (let i = 0; i < src.length; i += 4) {
+    stretched[i] = Math.min(255, Math.max(0, (src[i] - minLum) * scale));
+    stretched[i + 1] = Math.min(255, Math.max(0, (src[i + 1] - minLum) * scale));
+    stretched[i + 2] = Math.min(255, Math.max(0, (src[i + 2] - minLum) * scale));
+    stretched[i + 3] = src[i + 3];
+  }
+
+  const stride = width * 4;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * stride + x * 4;
+      if (x === 0 || y === 0 || x === width - 1 || y === height - 1) {
+        out[idx] = stretched[idx];
+        out[idx + 1] = stretched[idx + 1];
+        out[idx + 2] = stretched[idx + 2];
+        out[idx + 3] = 255;
+        continue;
+      }
+      for (let c = 0; c < 3; c++) {
+        const center = stretched[idx + c] * 2;
+        const neighbors =
+          (stretched[idx - 4 + c] +
+            stretched[idx + 4 + c] +
+            stretched[idx - stride + c] +
+            stretched[idx + stride + c]) *
+          0.25;
+        out[idx + c] = Math.min(255, Math.max(0, center - neighbors));
+      }
+      out[idx + 3] = 255;
+    }
+  }
+
+  imgData.data.set(out);
+  ctx.putImageData(imgData, 0, 0);
+}
+
+async function preprocessPhoto(file, enhance) {
+  const bitmap = await createImageBitmap(file);
+  const maxDim = 2048;
+  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+  const width = Math.max(1, Math.round(bitmap.width * scale));
+  const height = Math.max(1, Math.round(bitmap.height * scale));
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(bitmap, 0, 0, width, height);
+  bitmap.close();
+
+  if (enhance) {
+    enhanceImageData(ctx, width, height);
+  }
+
+  return { canvas, ctx, width, height };
+}
+
+async function showCanvasPreview(canvas) {
+  const blob = await new Promise((resolve) =>
+    canvas.toBlob(resolve, "image/jpeg", 0.9)
+  );
+  if (previewObjectUrl) {
+    URL.revokeObjectURL(previewObjectUrl);
+  }
+  previewObjectUrl = URL.createObjectURL(blob);
+  previewImg.src = previewObjectUrl;
+  const kb = Math.round(blob.size / 1024);
+  previewMeta.textContent = `(${canvas.width}×${canvas.height}, ${kb} KB)`;
+  previewWrap.hidden = false;
+}
+
+async function updatePreview() {
+  if (!selectedFile) return;
+  try {
+    const { canvas } = await preprocessPhoto(selectedFile, enhanceToggle.checked);
+    await showCanvasPreview(canvas);
+  } catch {
+    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+    previewObjectUrl = URL.createObjectURL(selectedFile);
+    previewImg.src = previewObjectUrl;
+    previewMeta.textContent = "";
+    previewWrap.hidden = false;
+  }
+}
+
+function handleFileSelection(file) {
+  if (!file) return;
+  selectedFile = file;
+  fileNameEl.textContent = file.name;
+  validatePhoto();
+  updatePreview();
+}
+
+function clearPhoto() {
+  selectedFile = null;
+  photoInput.value = "";
+  fileNameEl.textContent = "Choose a photo or drag it here";
+  previewWrap.hidden = true;
+  if (previewObjectUrl) {
+    URL.revokeObjectURL(previewObjectUrl);
+    previewObjectUrl = null;
+  }
+  previewImg.removeAttribute("src");
+  setFieldError(photoInput, photoError, "");
+}
+
+async function getOcrWorker() {
+  if (ocrWorker) return ocrWorker;
+  if (!window.Tesseract) {
+    throw new Error("OCR engine failed to load. Check your internet connection and reload.");
+  }
+  ocrWorker = await window.Tesseract.createWorker("eng", 1, {
+    logger: () => {},
+  });
+  return ocrWorker;
+}
+
+/**
+ * Splits the board into overlapping vertical strips, upscales 2x,
+ * and scans for numeric IDs to locate the exact (cx, cy) of targetId.
+ */
+async function findTargetIdBox(canvas, targetId, worker) {
+  const { width, height } = canvas;
+  const stripCount = 4;
+  const stripWidth = Math.round(width * 0.34);
+  const stepX = Math.round((width - stripWidth) / (stripCount - 1));
+  const upscale = 2;
+
+  await worker.setParameters({
+    tessedit_char_whitelist: "0123456789",
+    tessedit_pageseg_mode: "11",
+  });
+
+  const stripCanvas = document.createElement("canvas");
+  const stripCtx = stripCanvas.getContext("2d");
+
+  for (let i = 0; i < stripCount; i++) {
+    setStatus(`Scanning columns (${i + 1}/${stripCount}) for ID ${targetId}…`);
+    const sx = i === stripCount - 1 ? width - stripWidth : i * stepX;
+
+    stripCanvas.width = stripWidth * upscale;
+    stripCanvas.height = height * upscale;
+    stripCtx.imageSmoothingEnabled = true;
+    stripCtx.imageSmoothingQuality = "high";
+    stripCtx.drawImage(
+      canvas,
+      sx,
+      0,
+      stripWidth,
+      height,
+      0,
+      0,
+      stripCanvas.width,
+      stripCanvas.height
+    );
+
+    const { data } = await worker.recognize(stripCanvas);
+    const words = data?.words || [];
+    for (const w of words) {
+      const cleaned = (w.text || "").replace(/\D/g, "");
+      if (cleaned === targetId) {
+        const x0 = sx + w.bbox.x0 / upscale;
+        const y0 = w.bbox.y0 / upscale;
+        const x1 = sx + w.bbox.x1 / upscale;
+        const y1 = w.bbox.y1 / upscale;
+        return {
+          x0,
+          y0,
+          x1,
+          y1,
+          cx: (x0 + x1) / 2,
+          cy: (y0 + y1) / 2,
+          boxW: x1 - x0,
+          boxH: y1 - y0,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Classifies a row's 75th-percentile background color as:
+ * 'light' (ID cell), 'header' (dark blue/red studio header), or 'dark' (border/empty).
+ */
+function classifyPixel(r, g, b, cellLum = 170) {
+  const lum = (r * 77 + g * 150 + b * 29) >> 8;
+  const maxC = Math.max(r, g, b);
+
+  // Light ID cell (white, light grey, light blue, yellow/orange highlight)
+  if (lum >= cellLum * 0.72 || (maxC > 150 && r > 110 && g > 110)) {
+    return "light";
+  }
+  // Studio header (royal blue, warm-light dark slate-navy, or red NCNS ENG)
+  if (lum >= 20 || (b >= r + 15 && b >= 40) || (r >= b + 20 && r >= 60)) {
+    return "header";
+  }
+  // Black TV bezel / deep shadow
+  return "dark";
+}
+
+function measureCellLuminance(ctx, width, height, box) {
+  const halfSpan = Math.max(18, Math.round(box.boxW * 1.1));
+  const xStart = Math.max(0, Math.round(box.cx - halfSpan));
+  const xEnd = Math.min(width - 1, Math.round(box.cx + halfSpan));
+  const spanW = Math.max(1, xEnd - xStart + 1);
+  const y = Math.min(height - 1, Math.max(0, Math.round(box.cy)));
+  const row = ctx.getImageData(xStart, y, spanW, 1).data;
+  const lums = new Array(spanW);
+  for (let x = 0; x < spanW; x++) {
+    const p = x * 4;
+    lums[x] = (row[p] * 77 + row[p + 1] * 150 + row[p + 2] * 29) >> 8;
+  }
+  lums.sort((a, b) => a - b);
+  return Math.max(110, lums[Math.min(spanW - 1, Math.floor(spanW * 0.8))]);
+}
+
+function sampleRowProfile(ctx, width, height, cx, halfSpan, cellLum, boxW) {
+  const xStart = Math.max(0, Math.round(cx - halfSpan));
+  const xEnd = Math.min(width - 1, Math.round(cx + halfSpan));
+  const spanW = Math.max(1, xEnd - xStart + 1);
+  const imgData = ctx.getImageData(xStart, 0, spanW, height).data;
+
+  // Exclude the centered digit region so dark ink on IDs doesn't look like a header
+  const centerLocal = Math.round(cx) - xStart;
+  const skipHalf = Math.max(4, Math.floor(boxW * 0.45));
+  const edgeIndices = [];
+  for (let x = 0; x < spanW; x++) {
+    if (Math.abs(x - centerLocal) >= skipHalf) {
+      edgeIndices.push(x);
+    }
+  }
+  const activeIndices = edgeIndices.length >= 4 ? edgeIndices : Array.from({ length: spanW }, (_, i) => i);
+
+  const profile = new Array(height);
+  const samples = new Array(activeIndices.length);
+
+  for (let y = 0; y < height; y++) {
+    const rowOffset = y * spanW * 4;
+    for (let i = 0; i < activeIndices.length; i++) {
+      const idx = rowOffset + activeIndices[i] * 4;
+      const r = imgData[idx];
+      const g = imgData[idx + 1];
+      const b = imgData[idx + 2];
+      samples[i] = { r, g, b, lum: r * 0.3 + g * 0.59 + b * 0.11 };
+    }
+    samples.sort((a, b) => a.lum - b.lum);
+    const pick = samples[Math.floor(samples.length * 0.2)];
+    profile[y] = classifyPixel(pick.r, pick.g, pick.b, cellLum);
+  }
+  return profile;
+}
+
+/**
+ * Uses the vertical color profile around (cx, cy) to find the studio header
+ * above targetId, the bottom of the studio block, and the row boundaries.
+ */
+function segmentStudioColumn(ctx, width, height, box, cellLum) {
+  const halfSpan = Math.max(22, Math.round(box.boxW * 1.25));
+  const profile = sampleRowProfile(ctx, width, height, box.cx, halfSpan, cellLum, box.boxW);
+  // We know [box.y0 .. box.y1] is the target ID's own light cell
+  for (let py = Math.max(0, Math.floor(box.y0)); py <= Math.min(height - 1, Math.ceil(box.y1)); py++) {
+    profile[py] = "light";
+  }
+  const estRowH = Math.max(14, Math.round(box.boxH * 1.95));
+
+  // Walk up from cy until we enter a contiguous 'header' band (or hit the TV bezel)
+  let y = Math.round(box.cy);
+  let studioTopY = 0;
+  let headerBottomY = null;
+  let headerTopY = null;
+  let upDarkRun = 0;
+
+  while (y > 0) {
+    if (profile[y] === "header") {
+      let run = 0;
+      let k = y;
+      while (k > 0 && profile[k] === "header") {
+        run++;
+        k--;
+      }
+      if (run >= Math.max(4, Math.round(estRowH * 0.35))) {
+        headerBottomY = y;
+        headerTopY = k + 1;
+        studioTopY = y + 1;
+        break;
+      }
+      upDarkRun = 0;
+      y = k;
+    } else if (profile[y] === "dark") {
+      upDarkRun++;
+      if (upDarkRun >= Math.round(estRowH * 0.6)) {
+        studioTopY = y + upDarkRun;
+        break;
+      }
+      y--;
+    } else {
+      upDarkRun = 0;
+      y--;
+    }
+  }
+
+  // Walk down from cy until we hit the next 'header' band or sustained 'dark' background
+  let studioBottomY = height - 1;
+  y = Math.round(box.cy);
+  let darkRun = 0;
+  while (y < height) {
+    if (profile[y] === "header") {
+      let run = 0;
+      let k = y;
+      while (k < height && profile[k] === "header") {
+        run++;
+        k++;
+      }
+      if (run >= Math.max(4, Math.round(estRowH * 0.35))) {
+        studioBottomY = y - 1;
+        break;
+      }
+      y = k;
+      darkRun = 0;
+    } else if (profile[y] === "dark") {
+      darkRun++;
+      if (darkRun >= Math.round(estRowH * 0.7)) {
+        studioBottomY = y - darkRun;
+        break;
+      }
+      y++;
+    } else {
+      darkRun = 0;
+      y++;
+    }
+  }
+
+  studioTopY = Math.min(studioTopY, Math.max(0, Math.floor(box.y0) - 3));
+  studioBottomY = Math.max(studioBottomY, Math.min(height - 1, Math.ceil(box.y1) + 3));
+
+  // Segment light cells between studioTopY and studioBottomY into rows
+  const rows = [];
+  let inCell = false;
+  let cellStart = studioTopY;
+  for (let py = studioTopY; py <= studioBottomY; py++) {
+    if (profile[py] === "light") {
+      if (!inCell) {
+        inCell = true;
+        cellStart = py;
+      }
+    } else if (inCell) {
+      if (py - cellStart >= Math.round(estRowH * 0.45)) {
+        rows.push({ y0: cellStart, y1: py - 1 });
+      }
+      inCell = false;
+    }
+  }
+  if (inCell && studioBottomY - cellStart >= Math.round(estRowH * 0.45)) {
+    rows.push({ y0: cellStart, y1: studioBottomY });
+  }
+
+  // If cells merged because borders were faint, split long spans by estRowH
+  const finalRows = [];
+  for (const r of rows) {
+    const h = r.y1 - r.y0 + 1;
+    if (h > estRowH * 1.55) {
+      const count = Math.max(1, Math.round(h / estRowH));
+      const step = h / count;
+      for (let i = 0; i < count; i++) {
+        finalRows.push({
+          y0: Math.round(r.y0 + i * step),
+          y1: Math.round(r.y0 + (i + 1) * step) - 1,
+        });
+      }
+    } else {
+      finalRows.push(r);
+    }
+  }
+
+  let position = finalRows.findIndex(
+    (r) => box.cy >= r.y0 - 3 && box.cy <= r.y1 + 3
+  );
+  if (position === -1 && finalRows.length > 0) {
+    // Nearest row center fallback
+    let bestDist = Infinity;
+    finalRows.forEach((r, idx) => {
+      const mid = (r.y0 + r.y1) / 2;
+      const d = Math.abs(mid - box.cy);
+      if (d < bestDist) {
+        bestDist = d;
+        position = idx;
+      }
+    });
+  }
+
+  return {
+    headerBox:
+      headerTopY !== null ? { y0: headerTopY, y1: headerBottomY } : null,
+    studioTopY,
+    studioBottomY,
+    rows: finalRows,
+    position: position !== -1 ? position + 1 : null,
+    totalPeople: finalRows.length || null,
+  };
+}
+
+/**
+ * Detects the left and right pixel bounds of the column containing box.cx
+ * by scanning horizontally across the studio header (or ID cell).
+ */
+function detectColumnBounds(ctx, width, box, headerBox, cellLum) {
+  const maxHalf = Math.round(width / 16);
+  const y0 = headerBox ? Math.max(0, headerBox.y0 + 1) : Math.max(0, Math.round(box.cy - 2));
+  const y1 = headerBox ? Math.max(y0, headerBox.y1 - 1) : Math.round(box.cy + 2);
+  const sampleH = y1 - y0 + 1;
+
+  const xStart = Math.max(0, Math.round(box.cx - maxHalf));
+  const xEnd = Math.min(width - 1, Math.round(box.cx + maxHalf));
+  const spanW = xEnd - xStart + 1;
+  const block = ctx.getImageData(xStart, y0, spanW, sampleH).data;
+  const centerIdx = Math.round(box.cx) - xStart;
+
+  const targetType = headerBox ? "header" : "light";
+  const isColAt = (ix) => {
+    let matches = 0;
+    for (let sy = 0; sy < sampleH; sy++) {
+      const p = (sy * spanW + ix) * 4;
+      if (classifyPixel(block[p], block[p + 1], block[p + 2], cellLum) === targetType) {
+        matches++;
+      }
+    }
+    return matches >= Math.max(1, Math.floor(sampleH * 0.35));
+  };
+
+  let left = xStart;
+  for (let i = centerIdx - 1; i >= 0; i--) {
+    if (!isColAt(i)) {
+      left = xStart + i + 1;
+      break;
+    }
+  }
+
+  let right = xEnd;
+  for (let i = centerIdx + 1; i < spanW; i++) {
+    if (!isColAt(i)) {
+      right = xStart + i - 1;
+      break;
+    }
+  }
+
+  const minW = Math.round(box.boxW * 2.2);
+  const maxW = Math.round(width / 10);
+  if (right - left < minW) {
+    left = Math.max(0, Math.round(box.cx - minW / 2));
+    right = Math.min(width - 1, Math.round(box.cx + minW / 2));
+  } else if (right - left > maxW) {
+    left = Math.max(0, Math.round(box.cx - maxW / 2));
+    right = Math.min(width - 1, Math.round(box.cx + maxW / 2));
+  }
+
+  return { left, right, colWidth: right - left + 1 };
+}
+
+/**
+ * Crops the studio header, inverts white-on-dark to black-on-white,
+ * binarizes cleanly with white padding, upscales 3x, and reads the studio name.
+ */
+async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
+  if (!headerBox) return "UNKNOWN STUDIO";
+  const sx = Math.max(0, colBounds.left + 1);
+  const sw = Math.max(10, colBounds.colWidth - 2);
+  const sy = Math.max(0, headerBox.y0 - 1);
+  const sh = Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 + 3);
+
+  const upscale = 4;
+  const pad = 20;
+  const hCanvas = document.createElement("canvas");
+  hCanvas.width = sw * upscale + pad * 2;
+  hCanvas.height = sh * upscale + pad * 2;
+  const hCtx = hCanvas.getContext("2d", { willReadFrequently: true });
+  hCtx.fillStyle = "#ffffff";
+  hCtx.fillRect(0, 0, hCanvas.width, hCanvas.height);
+  hCtx.imageSmoothingEnabled = true;
+  hCtx.imageSmoothingQuality = "high";
+  hCtx.drawImage(canvas, sx, sy, sw, sh, pad, pad, sw * upscale, sh * upscale);
+
+  // Invert white-on-dark header text into dark-on-light and contrast-stretch adaptively
+  const img = hCtx.getImageData(pad, pad, sw * upscale, sh * upscale);
+  const d = img.data;
+  const invLums = new Uint8Array(d.length / 4);
+  const hist = new Uint32Array(256);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    const inv = 255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8);
+    invLums[p] = inv;
+    hist[inv]++;
+  }
+  const total = invLums.length;
+  let acc = 0;
+  let minL = 0;
+  let maxL = 255;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= total * 0.02) {
+      minL = i;
+      break;
+    }
+  }
+  acc = 0;
+  for (let i = 255; i >= 0; i--) {
+    acc += hist[i];
+    if (acc >= total * 0.02) {
+      maxL = i;
+      break;
+    }
+  }
+  const span = Math.max(20, maxL - minL);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    const v = Math.min(255, Math.max(0, Math.round(((invLums[p] - minL) * 255) / span)));
+    d[i] = v;
+    d[i + 1] = v;
+    d[i + 2] = v;
+  }
+  hCtx.putImageData(img, pad, pad);
+
+  await worker.setParameters({
+    tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 /+().-",
+    tessedit_pageseg_mode: "7",
+  });
+
+  let { data } = await worker.recognize(hCanvas);
+  let text = (data?.text || "").replace(/\s+/g, " ").trim();
+
+  if (!text) {
+    await worker.setParameters({
+      tessedit_char_whitelist: "",
+      tessedit_pageseg_mode: "6",
+    });
+    ({ data } = await worker.recognize(hCanvas));
+    text = (data?.text || "").replace(/\s+/g, " ").trim();
+  }
+
+  return text || "UNKNOWN STUDIO";
+}
+
+/**
+ * Reads all numeric IDs in the single studio column crop in one pass (PSM 6),
+ * returning them in top-to-bottom order.
+ */
+async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds, targetId, worker) {
+  const sx = Math.max(0, colBounds.left + 2);
+  const sw = Math.max(10, colBounds.colWidth - 4);
+  const sy = Math.max(0, studioTopY);
+  const sh = Math.max(10, studioBottomY - studioTopY + 1);
+
+  const upscale = 3;
+  const pad = 16;
+  const cCanvas = document.createElement("canvas");
+  cCanvas.width = sw * upscale + pad * 2;
+  cCanvas.height = sh * upscale + pad * 2;
+  const cCtx = cCanvas.getContext("2d", { willReadFrequently: true });
+  cCtx.fillStyle = "#ffffff";
+  cCtx.fillRect(0, 0, cCanvas.width, cCanvas.height);
+  cCtx.imageSmoothingEnabled = true;
+  cCtx.imageSmoothingQuality = "high";
+  cCtx.drawImage(canvas, sx, sy, sw, sh, pad, pad, sw * upscale, sh * upscale);
+
+  // Convert to grayscale so yellow vs light-blue cell backgrounds read uniformly
+  const cImg = cCtx.getImageData(pad, pad, sw * upscale, sh * upscale);
+  const cd = cImg.data;
+  for (let i = 0; i < cd.length; i += 4) {
+    const lum = (cd[i] * 77 + cd[i + 1] * 150 + cd[i + 2] * 29) >> 8;
+    cd[i] = lum;
+    cd[i + 1] = lum;
+    cd[i + 2] = lum;
+  }
+  cCtx.putImageData(cImg, pad, pad);
+
+  await worker.setParameters({
+    tessedit_char_whitelist: "0123456789",
+    tessedit_pageseg_mode: "6",
+  });
+
+  const { data } = await worker.recognize(cCanvas);
+  const lines = data?.lines || [];
+  const ids = [];
+  for (const line of lines) {
+    const digits = (line.text || "").replace(/\D/g, "");
+    if (digits.length >= 2) {
+      ids.push(digits);
+    }
+  }
+  return ids;
+}
+
+function drawMatchOverlay(canvas, box, headerBox, colBounds) {
+  const ctx = canvas.getContext("2d");
+  ctx.save();
+
+  if (headerBox) {
+    ctx.strokeStyle = "#3b82f6";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(
+      colBounds.left,
+      headerBox.y0,
+      colBounds.colWidth,
+      headerBox.y1 - headerBox.y0
+    );
+  }
+
+  ctx.strokeStyle = "#10b981";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(box.x0 - 6, box.y0 - 4, box.boxW + 12, box.boxH + 8);
+  ctx.restore();
+}
+
+function renderResult(type, headline, metaText, ids = [], targetId = "") {
+  resultSection.innerHTML = "";
+  resultSection.hidden = false;
+
+  const banner = document.createElement("div");
+  banner.className = `result-banner is-${type}`;
+
+  const h = document.createElement("p");
+  h.className = "result-headline";
+  h.textContent = headline;
+  banner.appendChild(h);
+
+  if (metaText) {
+    const meta = document.createElement("p");
+    meta.className = "result-meta";
+    meta.textContent = metaText;
+    banner.appendChild(meta);
+  }
+
+  resultSection.appendChild(banner);
+
+  if (ids.length > 0) {
+    const roster = document.createElement("div");
+    roster.className = "roster";
+
+    const title = document.createElement("p");
+    title.className = "roster-title";
+    title.textContent = "Order in this studio (top to bottom):";
+    roster.appendChild(title);
+
+    const list = document.createElement("ol");
+    list.className = "roster-list";
+    ids.forEach((id, idx) => {
+      const li = document.createElement("li");
+      li.className = `roster-item${id === targetId ? " is-target" : ""}`;
+      li.textContent = `${idx + 1}. ${id}`;
+      list.appendChild(li);
+    });
+    roster.appendChild(list);
+    resultSection.appendChild(roster);
+  }
+}
+
+idInput.addEventListener("blur", () => {
+  idTouched = true;
+  validateId();
+});
+
+idInput.addEventListener("input", () => {
+  if (idTouched || idInput.getAttribute("aria-invalid") === "true") {
+    validateId();
+  }
+});
+
+photoInput.addEventListener("change", () => {
+  const file = photoInput.files?.[0];
+  if (file) handleFileSelection(file);
+});
+
+enhanceToggle.addEventListener("change", () => {
+  if (selectedFile) updatePreview();
+});
+
+clearPhotoBtn.addEventListener("click", clearPhoto);
+
+["dragenter", "dragover"].forEach((evt) => {
+  dropzone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    dropzone.classList.add("is-dragover");
+  });
+});
+
+["dragleave", "drop"].forEach((evt) => {
+  dropzone.addEventListener(evt, (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("is-dragover");
+  });
+});
+
+dropzone.addEventListener("drop", (e) => {
+  const file = e.dataTransfer?.files?.[0];
+  if (file) handleFileSelection(file);
+});
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  idTouched = true;
+
+  const isIdOk = validateId();
+  const isPhotoOk = validatePhoto();
+
+  if (!isIdOk) {
+    idInput.focus();
+    return;
+  }
+  if (!isPhotoOk) {
+    photoInput.focus();
+    return;
+  }
+
+  const targetId = idInput.value.trim();
+  submitBtn.disabled = true;
+  submitBtn.querySelector(".btn-text").textContent = "Analyzing photo…";
+
+  try {
+    setStatus("Enhancing photo…");
+    const { canvas, ctx, width, height } = await preprocessPhoto(
+      selectedFile,
+      enhanceToggle.checked
+    );
+
+    setStatus("Loading local OCR engine…");
+    const worker = await getOcrWorker();
+
+    const box = await findTargetIdBox(canvas, targetId, worker);
+    if (!box) {
+      setStatus("");
+      renderResult(
+        "warn",
+        `ID ${targetId} was not found on this photo.`,
+        "Try keeping enhancement enabled or taking a straighter, closer shot of the screen."
+      );
+      return;
+    }
+
+    setStatus("Detecting studio boundaries…");
+    const cellLum = measureCellLuminance(ctx, width, height, box);
+    const seg = segmentStudioColumn(ctx, width, height, box, cellLum);
+    const colBounds = detectColumnBounds(ctx, width, box, seg.headerBox, cellLum);
+
+    setStatus("Reading studio name…");
+    const studioName = await readStudioHeaderName(
+      canvas,
+      seg.headerBox,
+      colBounds,
+      worker
+    );
+
+    setStatus("Reading studio order…");
+    const idsInStudio = await readStudioColumnIds(
+      canvas,
+      seg.studioTopY,
+      seg.studioBottomY,
+      colBounds,
+      targetId,
+      worker
+    );
+
+    drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
+    await showCanvasPreview(canvas);
+
+    const exactIdx = idsInStudio.indexOf(targetId);
+    const total = idsInStudio.length || seg.totalPeople || "?";
+    const posNum = exactIdx !== -1 ? exactIdx + 1 : seg.position;
+    const pos = posNum ? ordinal(posNum) : "?";
+    const headline = `You're on studio ${studioName}, there's ${total} amount of people there and you're the ${pos} in order`;
+
+    renderResult(
+      "success",
+      headline,
+      "Processed locally in your browser (blue = studio header, green = your ID).",
+      idsInStudio,
+      targetId
+    );
+  } catch (err) {
+    renderResult(
+      "error",
+      "Could not process the photo locally.",
+      err instanceof Error ? err.message : ""
+    );
+  } finally {
+    setStatus("");
+    submitBtn.disabled = false;
+    submitBtn.querySelector(".btn-text").textContent = "Check Studio";
+  }
+});
