@@ -2,7 +2,6 @@ const setupCard = document.getElementById("setup-card");
 const setupForm = document.getElementById("setup-form");
 const checkerCard = document.getElementById("checker-card");
 const form = document.getElementById("check-form");
-const savedIdBar = document.getElementById("saved-id-bar");
 const savedIdValue = document.getElementById("saved-id-value");
 const changeIdBtn = document.getElementById("change-id-btn");
 const idInput = document.getElementById("user-id");
@@ -20,12 +19,16 @@ const submitBtn = document.getElementById("submit-btn");
 const statusText = document.getElementById("status-text");
 const resultSection = document.getElementById("result-section");
 
+const SAVED_ID_KEY = "studiocheck_saved_id";
+
+let savedId = "";
 let selectedFile = null;
 let previewObjectUrl = null;
 let idTouched = false;
 let ocrWorkersPromise = null;
-let cachedPreprocess = null; // { file, enhance, canvas, ctx, width, height }
-let cachedBoardScan = null; // { file, enhance, promise }
+let cachedPreprocess = null; // { file, canvas, ctx, width, height }
+let cachedScanAll = null; // { file, allStripsPromise }
+let activeScanId = 0;
 
 function ordinal(n) {
   const num = Number(n);
@@ -94,29 +97,25 @@ function validatePhoto() {
 }
 
 /**
- * 1st-99th percentile contrast stretch + mild 3x3 unsharp-mask sharpening
- * to improve readability of small IDs under glare or low-contrast angles.
+ * Fallback CPU contrast stretch + mild 3x3 sharpen if CanvasRenderingContext2D.filter is unavailable.
  */
 function enhanceImageData(ctx, width, height) {
   const imgData = ctx.getImageData(0, 0, width, height);
   const src = imgData.data;
   const out = new Uint8ClampedArray(src.length);
-
   const hist = new Uint32Array(256);
+
   for (let i = 0; i < src.length; i += 4) {
     const lum = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
     hist[lum]++;
   }
   const totalPixels = width * height;
-  const lowTarget = totalPixels * 0.01;
-  const highTarget = totalPixels * 0.99;
-
   let acc = 0;
   let minLum = 0;
   let maxLum = 255;
   for (let i = 0; i < 256; i++) {
     acc += hist[i];
-    if (acc >= lowTarget) {
+    if (acc >= totalPixels * 0.01) {
       minLum = i;
       break;
     }
@@ -124,21 +123,19 @@ function enhanceImageData(ctx, width, height) {
   acc = 0;
   for (let i = 255; i >= 0; i--) {
     acc += hist[i];
-    if (acc >= totalPixels - highTarget) {
+    if (acc >= totalPixels * 0.01) {
       maxLum = i;
       break;
     }
   }
 
-  const range = Math.max(32, maxLum - minLum);
-  const scale = 255 / range;
-
+  const scale = 255 / Math.max(32, maxLum - minLum);
   const stretched = new Uint8ClampedArray(src.length);
   for (let i = 0; i < src.length; i += 4) {
     stretched[i] = Math.min(255, Math.max(0, (src[i] - minLum) * scale));
     stretched[i + 1] = Math.min(255, Math.max(0, (src[i + 1] - minLum) * scale));
     stretched[i + 2] = Math.min(255, Math.max(0, (src[i + 2] - minLum) * scale));
-    stretched[i + 3] = src[i + 3];
+    stretched[i + 3] = 255;
   }
 
   const stride = width * 4;
@@ -170,18 +167,9 @@ function enhanceImageData(ctx, width, height) {
   ctx.putImageData(imgData, 0, 0);
 }
 
-async function preprocessPhoto(file, enhance = true) {
-  if (
-    cachedPreprocess &&
-    cachedPreprocess.file === file &&
-    cachedPreprocess.enhance === enhance
-  ) {
-    return {
-      canvas: cachedPreprocess.canvas,
-      ctx: cachedPreprocess.ctx,
-      width: cachedPreprocess.width,
-      height: cachedPreprocess.height,
-    };
+async function preprocessPhoto(file) {
+  if (cachedPreprocess && cachedPreprocess.file === file) {
+    return cachedPreprocess;
   }
 
   const bitmap = await createImageBitmap(file);
@@ -195,70 +183,53 @@ async function preprocessPhoto(file, enhance = true) {
   canvas.height = height;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
-  if (enhance && "filter" in ctx) {
-    // GPU-accelerated contrast & clarity boost (<20ms)
+  if ("filter" in ctx) {
     ctx.filter = "contrast(1.15) brightness(1.01)";
     ctx.drawImage(bitmap, 0, 0, width, height);
     ctx.filter = "none";
   } else {
     ctx.drawImage(bitmap, 0, 0, width, height);
-    if (enhance) {
-      enhanceImageData(ctx, width, height);
-    }
+    enhanceImageData(ctx, width, height);
   }
   bitmap.close();
 
-  cachedPreprocess = { file, enhance, canvas, ctx, width, height };
-  return { canvas, ctx, width, height };
+  cachedPreprocess = { file, canvas, ctx, width, height };
+  return cachedPreprocess;
 }
 
-async function showCanvasPreview(canvas) {
-  const blob = await new Promise((resolve) =>
-    canvas.toBlob(resolve, "image/jpeg", 0.9)
+function showCanvasPreview(canvas) {
+  canvas.toBlob(
+    (blob) => {
+      if (!blob) return;
+      if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+      previewObjectUrl = URL.createObjectURL(blob);
+      previewImg.src = previewObjectUrl;
+      const kb = Math.round(blob.size / 1024);
+      previewMeta.textContent = `(${canvas.width}×${canvas.height}, ${kb} KB)`;
+      previewWrap.hidden = false;
+    },
+    "image/jpeg",
+    0.88
   );
-  if (previewObjectUrl) {
-    URL.revokeObjectURL(previewObjectUrl);
-  }
-  previewObjectUrl = URL.createObjectURL(blob);
-  previewImg.src = previewObjectUrl;
-  const kb = Math.round(blob.size / 1024);
-  previewMeta.textContent = `(${canvas.width}×${canvas.height}, ${kb} KB)`;
-  previewWrap.hidden = false;
-}
-
-async function updatePreview() {
-  if (!selectedFile) return;
-  try {
-    const { canvas } = await preprocessPhoto(selectedFile, true);
-    await showCanvasPreview(canvas);
-    // Start scanning the board in the background while the user types their ID
-    getOrScanBoard(selectedFile, true, canvas).catch(() => {});
-  } catch {
-    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-    previewObjectUrl = URL.createObjectURL(selectedFile);
-    previewImg.src = previewObjectUrl;
-    previewMeta.textContent = "";
-    previewWrap.hidden = false;
-  }
 }
 
 function handleFileSelection(file) {
   if (!file) return;
   selectedFile = file;
   cachedPreprocess = null;
-  cachedBoardScan = null;
+  cachedScanAll = null;
   fileNameEl.textContent = file.name;
   validatePhoto();
   uploadFieldWrap.hidden = true;
   submitBtn.hidden = false;
-  // Auto-run check immediately upon upload when an ID is saved
   runCheck();
 }
 
 function clearPhoto() {
+  activeScanId++;
   selectedFile = null;
   cachedPreprocess = null;
-  cachedBoardScan = null;
+  cachedScanAll = null;
   uploadFieldWrap.hidden = false;
   submitBtn.hidden = true;
   photoInput.value = "";
@@ -273,6 +244,10 @@ function clearPhoto() {
   setFieldError(photoInput, photoError, "");
 }
 
+/**
+ * Boots up to 4 parallel Tesseract.js workers configured once at init for pure
+ * numeric recognition (no English dictionary DAWG overhead).
+ */
 function getOcrWorkers() {
   if (ocrWorkersPromise) return ocrWorkersPromise;
   ocrWorkersPromise = (async () => {
@@ -284,210 +259,182 @@ function getOcrWorkers() {
       logger: () => {},
     };
     const count = Math.min(4, Math.max(2, navigator.hardwareConcurrency || 2));
-    return Promise.all(
+    const workers = await Promise.all(
       Array.from({ length: count }, () => window.Tesseract.createWorker("eng", 1, opts))
     );
+    await Promise.all(
+      workers.map((w) =>
+        w.setParameters({
+          tessedit_char_whitelist: "0123456789",
+          tessedit_pageseg_mode: "11",
+          load_system_dawg: "0",
+          load_freq_dawg: "0",
+        })
+      )
+    );
+    return workers;
   })();
   return ocrWorkersPromise;
 }
 
-// Pre-warm both fast OCR workers in the background so they are ready before submit
+// Pre-warm OCR workers & register Service Worker for offline/instant repeat loads
 window.addEventListener("load", () => {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
   setTimeout(() => {
     getOcrWorkers().catch(() => {
       ocrWorkersPromise = null;
     });
-  }, 250);
+  }, 200);
 });
 
-/**
- * Removes blue-screen color cast (using R+G luminance) and applies O(1)
- * Integral-Image Division Normalization to flatten shadows and glare gradients
- * on photographed displays.
- */
-function normalizeDisplayStripForOcr(ctx, width, height) {
-  const imgData = ctx.getImageData(0, 0, width, height);
-  const src = imgData.data;
-  const total = width * height;
-  const gray = new Float32Array(total);
+async function scanRegion(canvas, worker, sx, sy, regWidth, regHeight, upscale) {
+  const safeScale = Math.min(upscale, 4096 / Math.max(regWidth, regHeight));
+  const stripCanvas = document.createElement("canvas");
+  stripCanvas.width = Math.max(1, Math.round(regWidth * safeScale));
+  stripCanvas.height = Math.max(1, Math.round(regHeight * safeScale));
+  const stripCtx = stripCanvas.getContext("2d");
+  stripCtx.imageSmoothingEnabled = true;
+  stripCtx.imageSmoothingQuality = "high";
+  stripCtx.drawImage(
+    canvas,
+    sx,
+    sy,
+    regWidth,
+    regHeight,
+    0,
+    0,
+    stripCanvas.width,
+    stripCanvas.height
+  );
 
-  // 1. Blue-cast removal: R+G weighting ignores heavy blue display tint
-  for (let i = 0, p = 0; i < src.length; i += 4, p++) {
-    gray[p] = src[i] * 0.45 + src[i + 1] * 0.55;
+  const { data } = await worker.recognize(stripCanvas);
+  const words = data?.words || [];
+  const items = [];
+  for (const w of words) {
+    const cleaned = (w.text || "").replace(/\D/g, "");
+    if (cleaned.length < 3) continue;
+    const x0 = sx + w.bbox.x0 / safeScale;
+    const y0 = sy + w.bbox.y0 / safeScale;
+    const x1 = sx + w.bbox.x1 / safeScale;
+    const y1 = sy + w.bbox.y1 / safeScale;
+    items.push({
+      id: cleaned,
+      x0,
+      y0,
+      x1,
+      y1,
+      cx: (x0 + x1) / 2,
+      cy: (y0 + y1) / 2,
+      boxW: x1 - x0,
+      boxH: y1 - y0,
+    });
   }
-
-  // 2. Build 2D Integral Image (Summed-Area Table) for O(1) local mean
-  const stride = width + 1;
-  const integral = new Float64Array(stride * (height + 1));
-  for (let y = 1; y <= height; y++) {
-    let rowSum = 0;
-    const srcRow = (y - 1) * width;
-    const dstRow = y * stride;
-    const prevRow = (y - 1) * stride;
-    for (let x = 1; x <= width; x++) {
-      rowSum += gray[srcRow + (x - 1)];
-      integral[dstRow + x] = integral[prevRow + x] + rowSum;
-    }
-  }
-
-  // 3. Division normalization: use a cell-sized radius (~0.8% of width) so dark headers don't pull down localMean
-  const radius = Math.max(8, Math.round(width * 0.008));
-  for (let y = 0; y < height; y++) {
-    const y0 = Math.max(0, y - radius);
-    const y1 = Math.min(height - 1, y + radius);
-    const row0 = y0 * stride;
-    const row1 = (y1 + 1) * stride;
-
-    for (let x = 0; x < width; x++) {
-      const x0 = Math.max(0, x - radius);
-      const x1 = Math.min(width - 1, x + radius);
-      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
-      const sum =
-        integral[row1 + (x1 + 1)] -
-        integral[row0 + (x1 + 1)] -
-        integral[row1 + x0] +
-        integral[row0 + x0];
-      const localMean = sum / area;
-
-      const p = y * width + x;
-      const normalized = localMean > 15 ? (gray[p] / localMean) * 215 : gray[p];
-      const v = Math.min(255, Math.max(0, Math.round(normalized)));
-      const idx = p * 4;
-      src[idx] = v;
-      src[idx + 1] = v;
-      src[idx + 2] = v;
-    }
-  }
-
-  ctx.putImageData(imgData, 0, 0);
+  return items;
 }
 
 /**
- * Scans both halves of the board in parallel and returns all recognized IDs
- * with their bounding boxes. Cached per (file, enhance) so background pre-scan
- * and repeat lookups are instantaneous.
+ * Runs a batch of worker tasks in parallel and resolves as soon as the FIRST
+ * worker finds targetId, without waiting for slower workers in the batch.
  */
-function getOrScanBoard(file, enhance, canvas) {
-  if (
-    cachedBoardScan &&
-    cachedBoardScan.file === file &&
-    cachedBoardScan.enhance === enhance
-  ) {
-    return cachedBoardScan.promise;
-  }
+function raceBatchForTarget(tasks, targetId) {
+  return new Promise((resolve) => {
+    let remaining = tasks.length;
+    let settled = false;
+    const allResults = new Array(tasks.length);
 
-  const promise = (async () => {
-    const workers = await getOcrWorkers();
-    const { width, height } = canvas;
-    const stripWidth = Math.round(width * 0.54);
-    const offsets = [0, width - stripWidth];
-    const isLowRes = width < 1150 || height < 750;
-    const fastUpscale = isLowRes ? 2.0 : width >= 1400 ? 1.05 : 1.35;
-    const fallbackUpscale = isLowRes ? 3.0 : 2.1;
-
-    const scanRegion = async (worker, sx, sy, regWidth, regHeight, upscale, useNormalize = false) => {
-      await worker.setParameters({
-        tessedit_char_whitelist: "0123456789",
-        tessedit_pageseg_mode: "11",
-      });
-
-      // Clamp tile dimensions to 4096px max per side so 10x upscale never exceeds browser canvas limits
-      const safeScale = Math.min(upscale, 4096 / Math.max(regWidth, regHeight));
-      const stripCanvas = document.createElement("canvas");
-      stripCanvas.width = Math.max(1, Math.round(regWidth * safeScale));
-      stripCanvas.height = Math.max(1, Math.round(regHeight * safeScale));
-      const stripCtx = stripCanvas.getContext("2d", { willReadFrequently: true });
-      stripCtx.imageSmoothingEnabled = true;
-      stripCtx.imageSmoothingQuality = "high";
-      stripCtx.drawImage(
-        canvas,
-        sx,
-        sy,
-        regWidth,
-        regHeight,
-        0,
-        0,
-        stripCanvas.width,
-        stripCanvas.height
-      );
-
-      if (useNormalize) {
-        normalizeDisplayStripForOcr(stripCtx, stripCanvas.width, stripCanvas.height);
-      }
-
-      const { data } = await worker.recognize(stripCanvas);
-      const words = data?.words || [];
-      const items = [];
-      for (const w of words) {
-        const cleaned = (w.text || "").replace(/\D/g, "");
-        if (cleaned.length < 3) continue;
-        const x0 = sx + w.bbox.x0 / safeScale;
-        const y0 = sy + w.bbox.y0 / safeScale;
-        const x1 = sx + w.bbox.x1 / safeScale;
-        const y1 = sy + w.bbox.y1 / safeScale;
-        items.push({
-          id: cleaned,
-          x0,
-          y0,
-          x1,
-          y1,
-          cx: (x0 + x1) / 2,
-          cy: (y0 + y1) / 2,
-          boxW: x1 - x0,
-          boxH: y1 - y0,
+    tasks.forEach((taskPromise, idx) => {
+      taskPromise
+        .then((words) => {
+          allResults[idx] = words;
+          if (!settled) {
+            const match = words.find((w) => w.id === targetId);
+            if (match) {
+              settled = true;
+              resolve({ match, halfWords: words, workerIdx: idx, allDone: Promise.all(tasks) });
+              return;
+            }
+          }
+        })
+        .catch(() => {
+          allResults[idx] = [];
+        })
+        .finally(() => {
+          remaining--;
+          if (remaining === 0 && !settled) {
+            settled = true;
+            resolve({ match: null, allResults });
+          }
         });
-      }
-      return items;
-    };
-
-    const [leftWords, rightWords] = await Promise.all([
-      scanRegion(workers[0], offsets[0], 0, stripWidth, height, fastUpscale, false),
-      scanRegion(workers[1], offsets[1], 0, stripWidth, height, fastUpscale, false),
-    ]);
-
-    return { leftWords, rightWords, scanRegion, workers, width, height, fallbackUpscale };
-  })();
-
-  cachedBoardScan = { file, enhance, promise };
-  return promise;
+    });
+  });
 }
 
-async function findTargetIdBox(file, enhance, canvas, targetId) {
-  setStatus(`Scanning board for ID ${targetId}…`);
-  const board = await getOrScanBoard(file, enhance, canvas);
+async function findTargetIdBox(file, canvas, targetId) {
+  const workers = await getOcrWorkers();
+  const nWorkers = workers.length;
+  const { width, height } = canvas;
+  const isLowRes = width < 1150 || height < 750;
+  const fastUpscale = isLowRes ? 2.0 : width >= 1400 ? 1.1 : 1.35;
+  const fallbackUpscale = isLowRes ? 3.0 : 2.1;
 
-  for (const halfWords of [board.leftWords, board.rightWords]) {
-    const match = halfWords.find((w) => w.id === targetId);
-    if (match) return { box: match, halfWords, fuzzyFrom: null };
+  // Check cached strips first (instant repeat checks on the same photo)
+  if (cachedScanAll && cachedScanAll.file === file) {
+    const cachedStrips = await cachedScanAll.allStripsPromise;
+    for (const halfWords of cachedStrips) {
+      const match = halfWords.find((w) => w.id === targetId);
+      if (match) return { box: match, halfWords, idleWorker: workers[0] };
+    }
   }
 
-  // Fallback 1: 4 vertical strips (30% width) scanned in parallel across available workers
-  setStatus(`Retrying focused scan (${board.fallbackUpscale}x) for ID ${targetId}…`);
-  const narrowW = Math.round(board.width * 0.3);
-  const stepX = Math.round((board.width - narrowW) / 3);
-  const stripStarts = [0, stepX, stepX * 2, board.width - narrowW];
-  const fallbackWords = [];
-  const nWorkers = board.workers.length;
+  // Pass 1 (Fast): split across ALL available workers (up to 4 strips) & return on first match
+  setStatus(`Scanning board for ID ${targetId}…`);
+  const stripW = Math.round(width * (nWorkers >= 4 ? 0.3 : 0.54));
+  const stepX = nWorkers > 1 ? Math.round((width - stripW) / (nWorkers - 1)) : 0;
+  const fastTasks = workers.map((worker, idx) => {
+    const sx = idx === nWorkers - 1 ? width - stripW : idx * stepX;
+    return scanRegion(canvas, worker, sx, 0, stripW, height, fastUpscale);
+  });
+
+  const allFastPromise = Promise.all(fastTasks).catch(() => []);
+  cachedScanAll = { file, allStripsPromise: allFastPromise };
+
+  const fastRace = await raceBatchForTarget(fastTasks, targetId);
+  if (fastRace.match) {
+    return {
+      box: fastRace.match,
+      halfWords: fastRace.halfWords,
+      idleWorker: workers[fastRace.workerIdx],
+    };
+  }
+
+  // Pass 2 (Focused): higher upscale across 4 narrow strips
+  setStatus(`Retrying focused scan (${fallbackUpscale}x) for ID ${targetId}…`);
+  const narrowW = Math.round(width * 0.3);
+  const narrowStep = Math.round((width - narrowW) / 3);
+  const stripStarts = [0, narrowStep, narrowStep * 2, width - narrowW];
 
   for (let i = 0; i < stripStarts.length; i += nWorkers) {
     const batch = stripStarts.slice(i, i + nWorkers);
-    const batchResults = await Promise.all(
-      batch.map((sx, idx) =>
-        board.scanRegion(board.workers[idx], sx, 0, narrowW, board.height, board.fallbackUpscale, false)
-      )
+    const tasks = batch.map((sx, idx) =>
+      scanRegion(canvas, workers[idx], sx, 0, narrowW, height, fallbackUpscale)
     );
-    for (const halfWords of batchResults) {
-      fallbackWords.push(halfWords);
-      const match = halfWords.find((w) => w.id === targetId);
-      if (match) return { box: match, halfWords, fuzzyFrom: null };
+    const hit = await raceBatchForTarget(tasks, targetId);
+    if (hit.match) {
+      return {
+        box: hit.match,
+        halfWords: hit.halfWords,
+        idleWorker: workers[hit.workerIdx],
+      };
     }
   }
 
-  // Fallback 2: Deep tile scan up to 10x upscale (4x2 overlapping tiles, clean grayscale)
-  const tileW = Math.round(board.width * 0.3);
-  const tileH = Math.round(board.height * 0.56);
-  const tileXs = [0, stepX, stepX * 2, board.width - tileW];
-  const tileYs = [0, board.height - tileH];
+  // Pass 3 (Deep): up to 10x upscale across 8 overlapping tiles
+  const tileW = Math.round(width * 0.3);
+  const tileH = Math.round(height * 0.56);
+  const tileXs = [0, narrowStep, narrowStep * 2, width - tileW];
+  const tileYs = [0, height - tileH];
   const deepTiles = [];
   for (const ty of tileYs) {
     for (const tx of tileXs) {
@@ -497,39 +444,35 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
 
   for (let i = 0; i < deepTiles.length; i += nWorkers) {
     const batch = deepTiles.slice(i, i + nWorkers);
-    setStatus(`Deep-upscaling tiles (up to 10x, ${Math.min(i + nWorkers, deepTiles.length)}/${deepTiles.length}) for ID ${targetId}…`);
-    const batchResults = await Promise.all(
-      batch.map((t, idx) =>
-        board.scanRegion(board.workers[idx], t.tx, t.ty, tileW, tileH, 10, false)
-      )
+    setStatus(
+      `Deep-upscaling tiles (up to 10x, ${Math.min(i + nWorkers, deepTiles.length)}/${deepTiles.length}) for ID ${targetId}…`
     );
-    for (const halfWords of batchResults) {
-      fallbackWords.push(halfWords);
-      const match = halfWords.find((w) => w.id === targetId);
-      if (match) return { box: match, halfWords, fuzzyFrom: null };
+    const tasks = batch.map((t, idx) =>
+      scanRegion(canvas, workers[idx], t.tx, t.ty, tileW, tileH, 10)
+    );
+    const hit = await raceBatchForTarget(tasks, targetId);
+    if (hit.match) {
+      return {
+        box: hit.match,
+        halfWords: hit.halfWords,
+        idleWorker: workers[hit.workerIdx],
+      };
     }
   }
 
   return null;
 }
 
-/**
- * Classifies a row's 75th-percentile background color as:
- * 'light' (ID cell), 'header' (dark blue/red studio header), or 'dark' (border/empty).
- */
 function classifyPixel(r, g, b, cellLum = 170) {
   const lum = (r * 77 + g * 150 + b * 29) >> 8;
   const maxC = Math.max(r, g, b);
 
-  // Light ID cell (white, light grey, light blue, yellow/orange highlight)
   if (lum >= cellLum * 0.72 || (maxC > 150 && r > 110 && g > 110)) {
     return "light";
   }
-  // Studio header (royal blue, warm-light dark slate-navy, or red NCNS ENG)
   if (lum >= 20 || (b >= r + 15 && b >= 40) || (r >= b + 20 && r >= 60)) {
     return "header";
   }
-  // Black TV bezel / deep shadow
   return "dark";
 }
 
@@ -555,7 +498,6 @@ function sampleRowProfile(ctx, width, height, cx, halfSpan, cellLum, boxW) {
   const spanW = Math.max(1, xEnd - xStart + 1);
   const imgData = ctx.getImageData(xStart, 0, spanW, height).data;
 
-  // Exclude the centered digit region so dark ink on IDs doesn't look like a header
   const centerLocal = Math.round(cx) - xStart;
   const skipHalf = Math.max(4, Math.floor(boxW * 0.45));
   const edgeIndices = [];
@@ -564,7 +506,8 @@ function sampleRowProfile(ctx, width, height, cx, halfSpan, cellLum, boxW) {
       edgeIndices.push(x);
     }
   }
-  const activeIndices = edgeIndices.length >= 4 ? edgeIndices : Array.from({ length: spanW }, (_, i) => i);
+  const activeIndices =
+    edgeIndices.length >= 4 ? edgeIndices : Array.from({ length: spanW }, (_, i) => i);
 
   const profile = new Array(height);
   const samples = new Array(activeIndices.length);
@@ -585,20 +528,15 @@ function sampleRowProfile(ctx, width, height, cx, halfSpan, cellLum, boxW) {
   return profile;
 }
 
-/**
- * Uses the vertical color profile around (cx, cy) to find the studio header
- * above targetId, the bottom of the studio block, and the row boundaries.
- */
 function segmentStudioColumn(ctx, width, height, box, cellLum) {
   const halfSpan = Math.max(22, Math.round(box.boxW * 1.25));
   const profile = sampleRowProfile(ctx, width, height, box.cx, halfSpan, cellLum, box.boxW);
-  // We know [box.y0 .. box.y1] is the target ID's own light cell
   for (let py = Math.max(0, Math.floor(box.y0)); py <= Math.min(height - 1, Math.ceil(box.y1)); py++) {
     profile[py] = "light";
   }
   const estRowH = Math.max(14, Math.round(box.boxH * 1.95));
+  const minHdrRun = Math.max(4, Math.round(estRowH * 0.35));
 
-  // Walk up from cy until we enter a contiguous 'header' band (or hit the TV bezel)
   let y = Math.round(box.cy);
   let studioTopY = 0;
   let headerBottomY = null;
@@ -613,7 +551,7 @@ function segmentStudioColumn(ctx, width, height, box, cellLum) {
         run++;
         k--;
       }
-      if (run >= Math.max(4, Math.round(estRowH * 0.35))) {
+      if (run >= minHdrRun) {
         headerBottomY = y;
         headerTopY = k + 1;
         studioTopY = y + 1;
@@ -634,7 +572,6 @@ function segmentStudioColumn(ctx, width, height, box, cellLum) {
     }
   }
 
-  // Walk down from cy until we hit the next 'header' band or sustained 'dark' background
   let studioBottomY = height - 1;
   y = Math.round(box.cy);
   let darkRun = 0;
@@ -646,7 +583,7 @@ function segmentStudioColumn(ctx, width, height, box, cellLum) {
         run++;
         k++;
       }
-      if (run >= Math.max(4, Math.round(estRowH * 0.35))) {
+      if (run >= minHdrRun) {
         studioBottomY = y - 1;
         break;
       }
@@ -668,7 +605,6 @@ function segmentStudioColumn(ctx, width, height, box, cellLum) {
   studioTopY = Math.min(studioTopY, Math.max(0, Math.floor(box.y0) - 3));
   studioBottomY = Math.max(studioBottomY, Math.min(height - 1, Math.ceil(box.y1) + 3));
 
-  // Segment light cells between studioTopY and studioBottomY into rows
   const rows = [];
   let inCell = false;
   let cellStart = studioTopY;
@@ -689,7 +625,6 @@ function segmentStudioColumn(ctx, width, height, box, cellLum) {
     rows.push({ y0: cellStart, y1: studioBottomY });
   }
 
-  // If cells merged because borders were faint, split long spans by estRowH
   const finalRows = [];
   for (const r of rows) {
     const h = r.y1 - r.y0 + 1;
@@ -707,15 +642,11 @@ function segmentStudioColumn(ctx, width, height, box, cellLum) {
     }
   }
 
-  let position = finalRows.findIndex(
-    (r) => box.cy >= r.y0 - 3 && box.cy <= r.y1 + 3
-  );
+  let position = finalRows.findIndex((r) => box.cy >= r.y0 - 3 && box.cy <= r.y1 + 3);
   if (position === -1 && finalRows.length > 0) {
-    // Nearest row center fallback
     let bestDist = Infinity;
     finalRows.forEach((r, idx) => {
-      const mid = (r.y0 + r.y1) / 2;
-      const d = Math.abs(mid - box.cy);
+      const d = Math.abs((r.y0 + r.y1) / 2 - box.cy);
       if (d < bestDist) {
         bestDist = d;
         position = idx;
@@ -724,20 +655,14 @@ function segmentStudioColumn(ctx, width, height, box, cellLum) {
   }
 
   return {
-    headerBox:
-      headerTopY !== null ? { y0: headerTopY, y1: headerBottomY } : null,
+    headerBox: headerTopY !== null ? { y0: headerTopY, y1: headerBottomY } : null,
     studioTopY,
     studioBottomY,
-    rows: finalRows,
     position: position !== -1 ? position + 1 : null,
     totalPeople: finalRows.length || null,
   };
 }
 
-/**
- * Detects the left and right pixel bounds of the column containing box.cx
- * by scanning horizontally across the studio header (or ID cell).
- */
 function detectColumnBounds(ctx, width, box, headerBox, cellLum) {
   const maxHalf = Math.round(width / 16);
   const y0 = headerBox ? Math.max(0, headerBox.y0 + 1) : Math.max(0, Math.round(box.cy - 2));
@@ -791,160 +716,6 @@ function detectColumnBounds(ctx, width, box, headerBox, cellLum) {
   return { left, right, colWidth: right - left + 1 };
 }
 
-const KNOWN_STUDIOS = [
-  "ROOBET(CHECK CORP B)",
-  "S1 ROOBET(CHECK CORP B)",
-  "S33 SUB DUTCH",
-  "S11 DEDICATED",
-  "ONE(ENG)",
-  "R14/35 VIP DELUXE",
-  "S14 DEDICATED",
-  "POKER",
-  "AMERICAN RW",
-  "RWA26",
-  "RWA24",
-  "A42RW",
-  "RW14.2",
-  "RWA17",
-  "A81",
-  "A27 STAKE RW",
-  "LEO VEGAS A19",
-  "A26 SUB KOR UNIF",
-  "A39/A38HR DEDICATED",
-  "S23/24 VIP",
-  "A40VIP DEDICATED",
-  "TOP CARD SUB A15",
-  "A42 DEDICATED",
-  "A40HR",
-  "A62/A63/A64 BETSSON",
-  "A77 BETSSON+A50",
-  "A73 CASHOUT HR+A72.2 DEDICATED",
-  "STUDIO A79.1 HR DEDICATED",
-  "A85",
-  "FLUTTER 4TH FLOOR",
-  "A55 FLUTTER BJ",
-  "A78+A57 ROMANIAN",
-  "A74FLT",
-  "A55-GENERIC",
-  "ROMANIAN S4",
-  "NCNS ENG",
-  "S9 ENGLISH",
-  "S2 CO GENERIC BJ",
-  "S41 ENTAIN BJ",
-  "GP TO PRIVE",
-  "GP TO GSH",
-  "NO STUDIO",
-  "TR ENG",
-  "PART-TIME ENG A2",
-  "A34 GENERIC BJ",
-  "A12 GENERIC BJ",
-  "S23.4 GENERIC BJ",
-  "S52",
-  "A37SP GENERIC BJ",
-  "A47 GENERIC BJ",
-  "A52 GENERIC BJ",
-  "A67/A68 CASH OUT GENE",
-  "A67/A68 CASH OUT GENERIC BJ",
-  "A72.1 CO GENERIC BJ",
-  "A76",
-  "STUDIO A79.2 GENERIC BJ",
-  "A80 GENERIC BJ",
-  "S30",
-  "A38SP GENERIC BJ",
-  "S27",
-  "A39SP GENERIC BJ",
-  "S24HR",
-  "A41SP GENERIC BJ",
-  "A42CL GENERIC BJ",
-  "A82",
-  "S11 GENERIC",
-  "RUSSIAN CO",
-  "GREEK A11.2",
-  "A20 DUTCH A20.1",
-  "A33 TURKISH",
-  "ITALIAN",
-  "GERMAN A21",
-  "SPANISH A20.2",
-  "A71 SEOTDA",
-  "SWEDISH",
-];
-
-function levenshtein(a, b) {
-  const m = a.length;
-  const n = b.length;
-  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
-  for (let i = 0; i <= m; i++) dp[i][0] = i;
-  for (let j = 0; j <= n; j++) dp[0][j] = j;
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[i][j] = Math.min(
-        dp[i - 1][j] + 1,
-        dp[i][j - 1] + 1,
-        dp[i - 1][j - 1] + cost
-      );
-    }
-  }
-  return dp[m][n];
-}
-
-function matchKnownStudio(candidate) {
-  if (!candidate || candidate === "UNKNOWN STUDIO") return candidate;
-  if (KNOWN_STUDIOS.includes(candidate)) return candidate;
-
-  const candTokens = candidate.split(/\s+/).filter((t) => t.length >= 3);
-  let best = null;
-  let bestScore = 0;
-  for (const known of KNOWN_STUDIOS) {
-    const maxLen = Math.max(candidate.length, known.length);
-    const dist = levenshtein(candidate, known);
-    let sim = 1 - dist / maxLen;
-
-    // Boost when a distinctive studio token (like NCNS, FLUTTER, BETSSON, RWA26) matches
-    const knownTokens = known.split(/[\s/+()-]+/).filter((t) => t.length >= 3);
-    for (const ct of candTokens) {
-      if (knownTokens.includes(ct) && ct !== "GENERIC" && ct !== "DEDICATED") {
-        sim += 0.25;
-        break;
-      }
-    }
-
-    if (sim > bestScore) {
-      bestScore = sim;
-      best = known;
-    }
-  }
-
-  return best && bestScore >= 0.55 ? best : candidate;
-}
-
-function normalizeStudioName(raw) {
-  if (!raw) return "UNKNOWN STUDIO";
-  const cleaned = raw.replace(/\s+/g, " ").trim();
-  if (!cleaned) return "UNKNOWN STUDIO";
-  // Fix common OCR digit/letter confusions in studio codes like A85 (ABS), A55 (ASS), S30 (S3O)
-  const digitMap = { B: "8", S: "5", O: "0", I: "1", Z: "2" };
-  const parts = cleaned.split(" ").map((token, idx) => {
-    if (idx <= 1 && /^([ASR])(\d{2})1(\d{2})$/.test(token)) {
-      return token.replace(/^([ASR])(\d{2})1(\d{2})$/, "$1$2/$3");
-    }
-    if (idx <= 1 && /^[AS][0-9BSOIZ]{1,3}$/.test(token) && token !== "AS" && token !== "SO") {
-      return token[0] + token.slice(1).replace(/[BSOIZ]/g, (ch) => digitMap[ch] || ch);
-    }
-    return token;
-  });
-  const resolved = matchKnownStudio(parts.join(" "));
-  // If not a known studio and contains fewer than 2 letters (e.g. glare-garbled "1"), mark unreadable
-  if (!KNOWN_STUDIOS.includes(resolved) && (resolved.match(/[A-Z]/g) || []).length < 2) {
-    return "unreadable (glare)";
-  }
-  return resolved;
-}
-
-/**
- * Measures the actual top/bottom y-coordinates at the left and right sides of the
- * detected studio header tile so angled/warped headers are wrapped and leveled accurately.
- */
 function measureHeaderQuad(ctx, width, height, headerBox, colBounds, cellLum) {
   if (!headerBox) return null;
   const midY = Math.round((headerBox.y0 + headerBox.y1) / 2);
@@ -959,12 +730,12 @@ function measureHeaderQuad(ctx, width, height, headerBox, colBounds, cellLum) {
     const col = ctx.getImageData(x, sy0, 1, spanH).data;
     const center = midY - sy0;
 
-    // Locate the header band near midY (allow +/- 4px shift from perspective tilt)
-    let seed = center;
     const isHdr = (idx) => {
       const p = idx * 4;
       return classifyPixel(col[p], col[p + 1], col[p + 2], cellLum) === "header";
     };
+
+    let seed = center;
     if (!isHdr(seed)) {
       for (let d = 1; d <= maxStep; d++) {
         if (center - d >= 0 && isHdr(center - d)) {
@@ -1000,29 +771,20 @@ function measureHeaderQuad(ctx, width, height, headerBox, colBounds, cellLum) {
   };
 }
 
-/**
- * Crops the detected studio header directly from the board canvas, unshears any
- * tilt/warp using its left/right edges, and upscales 3x for crisp inline display.
- */
 function cropStudioHeaderDataUrl(canvas, headerQuad) {
   if (!headerQuad) return null;
   const { left, right, yTopL, yBotL, yTopR, yBotR } = headerQuad;
   const sw = Math.max(10, right - left + 1);
-  const hL = Math.max(6, yBotL - yTopL + 1);
-  const hR = Math.max(6, yBotR - yTopR + 1);
-  const sh = Math.round((hL + hR) / 2);
+  const sh = Math.round((Math.max(6, yBotL - yTopL + 1) + Math.max(6, yBotR - yTopR + 1)) / 2);
 
   const upscale = 3;
-  const outW = sw * upscale;
-  const outH = sh * upscale;
   const hCanvas = document.createElement("canvas");
-  hCanvas.width = outW;
-  hCanvas.height = outH;
+  hCanvas.width = sw * upscale;
+  hCanvas.height = sh * upscale;
   const hCtx = hCanvas.getContext("2d");
   hCtx.imageSmoothingEnabled = true;
   hCtx.imageSmoothingQuality = "high";
 
-  // Map (left, yTopL) -> (0, 0) and (right, yTopR) -> (outW, 0) via affine shear
   const midL = (yTopL + yBotL) / 2;
   const midR = (yTopR + yBotR) / 2;
   const slope = (midR - midL) / sw;
@@ -1038,103 +800,7 @@ function cropStudioHeaderDataUrl(canvas, headerQuad) {
   return hCanvas.toDataURL("image/png");
 }
 
-/**
- * Crops the studio header, inverts white-on-dark to black-on-white,
- * upscales 3x, and reads the studio name.
- */
-async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
-  if (!headerBox) return "UNKNOWN STUDIO";
-  // Crop exact headerBox height and inset 2px horizontally from column dividers
-  const sx = Math.max(0, colBounds.left + 2);
-  const sw = Math.max(10, colBounds.colWidth - 4);
-  const sy = Math.max(0, headerBox.y0);
-  const sh = Math.max(6, Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 + 1));
-
-  const upscale = 4;
-  const pad = 20;
-  const hCanvas = document.createElement("canvas");
-  hCanvas.width = sw * upscale + pad * 2;
-  hCanvas.height = sh * upscale + pad * 2;
-  const hCtx = hCanvas.getContext("2d", { willReadFrequently: true });
-  hCtx.fillStyle = "#ffffff";
-  hCtx.fillRect(0, 0, hCanvas.width, hCanvas.height);
-  hCtx.imageSmoothingEnabled = true;
-  hCtx.imageSmoothingQuality = "high";
-  hCtx.drawImage(canvas, sx, sy, sw, sh, pad, pad, sw * upscale, sh * upscale);
-
-  // Smoothly invert white-on-dark header text into dark-on-white background
-  const img = hCtx.getImageData(pad, pad, sw * upscale, sh * upscale);
-  const d = img.data;
-  const invLums = new Uint8Array(d.length / 4);
-  const hist = new Uint32Array(256);
-  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-    const inv = 255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8);
-    invLums[p] = inv;
-    hist[inv]++;
-  }
-  const total = invLums.length;
-  let acc = 0;
-  let minL = 0;
-  let maxL = 255;
-  for (let i = 0; i < 256; i++) {
-    acc += hist[i];
-    if (acc >= total * 0.03) {
-      minL = i;
-      break;
-    }
-  }
-  acc = 0;
-  for (let i = 0; i < 256; i++) {
-    acc += hist[i];
-    if (acc >= total * 0.85) {
-      maxL = i;
-      break;
-    }
-  }
-  const span = Math.max(20, maxL - minL);
-  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-    const v = Math.min(255, Math.max(0, Math.round(((invLums[p] - minL) * 255) / span)));
-    d[i] = v;
-    d[i + 1] = v;
-    d[i + 2] = v;
-  }
-  hCtx.putImageData(img, pad, pad);
-
-  await worker.setParameters({
-    tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 /+().-",
-    tessedit_pageseg_mode: "7",
-  });
-
-  let { data } = await worker.recognize(hCanvas);
-  let text = (data?.text || "").replace(/\s+/g, " ").trim();
-
-  if (!text || text.length <= 2) {
-    await worker.setParameters({
-      tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 /+().-",
-      tessedit_pageseg_mode: "8",
-    });
-    ({ data } = await worker.recognize(hCanvas));
-    const alt = (data?.text || "").replace(/\s+/g, " ").trim();
-    if (alt.length > text.length) text = alt;
-  }
-
-  if (!text) {
-    await worker.setParameters({
-      tessedit_char_whitelist: "",
-      tessedit_pageseg_mode: "6",
-    });
-    ({ data } = await worker.recognize(hCanvas));
-    text = (data?.text || "").replace(/\s+/g, " ").trim();
-  }
-
-  return normalizeStudioName(text);
-}
-
-/**
- * Reads all numeric IDs in the single studio column crop in one pass (PSM 6),
- * returning them in top-to-bottom order.
- */
-async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds, targetId, worker) {
+async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds, worker) {
   const sx = Math.max(0, colBounds.left + 4);
   const sw = Math.max(10, colBounds.colWidth - 8);
   const sy = Math.max(0, studioTopY);
@@ -1152,7 +818,6 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
   cCtx.imageSmoothingQuality = "high";
   cCtx.drawImage(canvas, sx, sy, sw, sh, pad, pad, sw * upscale, sh * upscale);
 
-  // Convert to grayscale so yellow vs light-blue cell backgrounds read uniformly
   const cImg = cCtx.getImageData(pad, pad, sw * upscale, sh * upscale);
   const cd = cImg.data;
   for (let i = 0; i < cd.length; i += 4) {
@@ -1163,15 +828,10 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
   }
   cCtx.putImageData(cImg, pad, pad);
 
-  await worker.setParameters({
-    tessedit_char_whitelist: "0123456789",
-    tessedit_pageseg_mode: "6",
-  });
-
+  await worker.setParameters({ tessedit_pageseg_mode: "6" });
   let { data } = await worker.recognize(cCanvas);
-  let rawLines = data?.lines || [];
   let items = [];
-  for (const line of rawLines) {
+  for (const line of data?.lines || []) {
     const digits = (line.text || "").replace(/\D/g, "");
     if (digits.length >= 3) {
       const cy = sy + ((line.bbox.y0 + line.bbox.y1) / 2 - pad) / upscale;
@@ -1179,16 +839,11 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
     }
   }
 
-  // Fallback to sparse-text mode (PSM 11) if PSM 6 missed lines due to borders
+  await worker.setParameters({ tessedit_pageseg_mode: "11" });
   if (items.length <= 1) {
-    await worker.setParameters({
-      tessedit_char_whitelist: "0123456789",
-      tessedit_pageseg_mode: "11",
-    });
     ({ data } = await worker.recognize(cCanvas));
-    const words = data?.words || [];
     items = [];
-    for (const w of words) {
+    for (const w of data?.words || []) {
       const digits = (w.text || "").replace(/\D/g, "");
       if (digits.length >= 3) {
         const cy = sy + ((w.bbox.y0 + w.bbox.y1) / 2 - pad) / upscale;
@@ -1285,9 +940,6 @@ function renderResult(type, headline, metaText, ids = [], targetId = "", studioC
   resultSection.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-const SAVED_ID_KEY = "studiocheck_saved_id";
-let savedId = "";
-
 function showSetupMode(prefill = "") {
   setupCard.hidden = false;
   checkerCard.hidden = true;
@@ -1352,8 +1004,6 @@ photoInput.addEventListener("change", () => {
   if (file) handleFileSelection(file);
 });
 
-// Removed enhanceToggle listener: enhancement is always enabled by default
-
 clearPhotoBtn.addEventListener("click", clearPhoto);
 
 ["dragenter", "dragover"].forEach((evt) => {
@@ -1401,44 +1051,39 @@ async function runCheck() {
     return;
   }
 
+  const scanId = ++activeScanId;
   const targetId = savedId;
   submitBtn.disabled = true;
   submitBtn.querySelector(".btn-text").textContent = "Analyzing photo…";
 
   try {
-    setStatus("Enhancing photo…");
-    const { canvas, ctx, width, height } = await preprocessPhoto(
-      selectedFile,
-      true
-    );
-    await showCanvasPreview(canvas);
+    setStatus("Preparing photo…");
+    const { canvas, ctx, width, height } = await preprocessPhoto(selectedFile);
+    if (scanId !== activeScanId) return;
+
+    // Show preview asynchronously without blocking OCR start
+    showCanvasPreview(canvas);
 
     setStatus("Loading local OCR engine…");
-    const workers = await getOcrWorkers();
+    const scanHit = await findTargetIdBox(selectedFile, canvas, targetId);
+    if (scanId !== activeScanId) return;
 
-    const scanHit = await findTargetIdBox(
-      selectedFile,
-      true,
-      canvas,
-      targetId
-    );
     if (!scanHit) {
       setStatus("");
       renderResult(
         "warn",
         `ID ${targetId} was not found on this photo.`,
-        "Try keeping enhancement enabled or taking a straighter, closer shot of the screen."
+        "Try taking a straighter, closer shot of the screen."
       );
       return;
     }
 
-    const { box, halfWords, fuzzyFrom } = scanHit;
+    const { box, halfWords, idleWorker } = scanHit;
     setStatus("Reading studio & order…");
     const cellLum = measureCellLuminance(ctx, width, height, box);
     const seg = segmentStudioColumn(ctx, width, height, box, cellLum);
     const colBounds = detectColumnBounds(ctx, width, box, seg.headerBox, cellLum);
 
-    // Filter already-recognized IDs from this half to the studio column bounds
     const colHalfW = Math.max(colBounds.colWidth * 0.48, box.boxW * 0.9);
     const fromScan = halfWords
       .filter(
@@ -1449,7 +1094,6 @@ async function runCheck() {
       )
       .sort((a, b) => a.cy - b.cy);
 
-    // Deduplicate any split fragments on the same row
     const dedupedScan = [];
     for (const item of fromScan) {
       const prev = dedupedScan[dedupedScan.length - 1];
@@ -1473,14 +1117,14 @@ async function runCheck() {
             seg.studioTopY,
             seg.studioBottomY,
             colBounds,
-            targetId,
-            workers[1]
+            idleWorker
           );
 
-    const annotatedCanvas = drawMatchOverlay(canvas, box, headerQuad);
-    await showCanvasPreview(annotatedCanvas);
+    if (scanId !== activeScanId) return;
 
-    // Match targetId by exact string or by closest vertical center (cy) in columnItems
+    const annotatedCanvas = drawMatchOverlay(canvas, box, headerQuad);
+    showCanvasPreview(annotatedCanvas);
+
     const rawItems = [...columnItems];
     if (!rawItems.some((item) => item.id === targetId)) {
       let bestIdx = -1;
@@ -1503,7 +1147,6 @@ async function runCheck() {
       }
     }
 
-    // Estimate row spacing from consecutive OCR items and fill any glare-obscured gaps
     let rowH = Math.max(12, box.boxH * 1.95);
     if (rawItems.length >= 2) {
       const diffs = [];
@@ -1521,7 +1164,6 @@ async function runCheck() {
 
     const finalIds = [];
     if (rawItems.length > 0) {
-      // Missing rows above the first OCR item (e.g. obscured by glare)
       const topGap = rawItems[0].cy - seg.studioTopY;
       const missingTop = Math.max(0, Math.round((topGap - rowH * 0.5) / rowH));
       for (let m = 0; m < missingTop; m++) finalIds.push("(unclear)");
@@ -1535,7 +1177,6 @@ async function runCheck() {
         finalIds.push(rawItems[i].id);
       }
 
-      // Missing rows below the last OCR item
       const botGap = seg.studioBottomY - rawItems[rawItems.length - 1].cy;
       const missingBot = Math.max(0, Math.round((botGap - rowH * 0.5) / rowH));
       for (let m = 0; m < missingBot; m++) finalIds.push("(unclear)");
@@ -1553,14 +1194,10 @@ async function runCheck() {
       fallback: `You're on (header not detected) ${pos} in order out of ${total} people`,
     };
 
-    const metaMsg = fuzzyFrom
-      ? `Closest OCR match ("${fuzzyFrom}" → ${targetId}) due to low-res/glare — verify the green box on the preview.`
-      : "Processed locally in your browser (blue = studio header, green = your ID).";
-
     renderResult(
       "success",
       headline,
-      metaMsg,
+      "Blue = studio header · Green = your ID",
       finalIds,
       targetId,
       studioCropUrl
@@ -1572,9 +1209,11 @@ async function runCheck() {
       err instanceof Error ? err.message : ""
     );
   } finally {
-    setStatus("");
-    submitBtn.disabled = false;
-    submitBtn.querySelector(".btn-text").textContent = "Re-check Photo";
+    if (scanId === activeScanId) {
+      setStatus("");
+      submitBtn.disabled = false;
+      submitBtn.querySelector(".btn-text").textContent = "Re-check Photo";
+    }
   }
 }
 
