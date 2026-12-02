@@ -632,11 +632,14 @@ function normalizeStudioName(raw) {
   if (!raw) return "UNKNOWN STUDIO";
   const cleaned = raw.replace(/\s+/g, " ").trim();
   if (!cleaned) return "UNKNOWN STUDIO";
-  // Fix common OCR digit/letter confusions in studio prefix codes (e.g. ASS -> A55)
-  const parts = cleaned.split(" ");
-  if (parts.length > 0 && /^A[S5]{2}$/.test(parts[0])) {
-    parts[0] = "A55";
-  }
+  // Fix common OCR digit/letter confusions in studio codes like A85 (ABS), A55 (ASS), S30 (S3O)
+  const digitMap = { B: "8", S: "5", O: "0", I: "1", Z: "2" };
+  const parts = cleaned.split(" ").map((token, idx) => {
+    if (idx <= 1 && /^[AS][0-9BSOIZ]{1,3}$/.test(token) && token !== "AS" && token !== "SO") {
+      return token[0] + token.slice(1).replace(/[BSOIZ]/g, (ch) => digitMap[ch] || ch);
+    }
+    return token;
+  });
   return parts.join(" ");
 }
 
