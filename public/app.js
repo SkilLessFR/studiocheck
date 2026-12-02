@@ -11,7 +11,6 @@ const photoInput = document.getElementById("photo-input");
 const photoError = document.getElementById("photo-error");
 const dropzone = document.getElementById("dropzone");
 const fileNameEl = document.getElementById("file-name");
-const enhanceToggle = document.getElementById("enhance-toggle");
 const previewWrap = document.getElementById("preview-wrap");
 const previewImg = document.getElementById("preview-img");
 const previewMeta = document.getElementById("preview-meta");
@@ -170,88 +169,7 @@ function enhanceImageData(ctx, width, height) {
   ctx.putImageData(imgData, 0, 0);
 }
 
-/**
- * Estimates the TV screen tilt angle (in degrees, within [-10, +10]) by
- * maximizing vertical row-projection sharpness on a tiny 280px-wide thumbnail.
- */
-function detectTiltAngleDeg(srcCanvas) {
-  const thumbW = Math.min(280, srcCanvas.width);
-  const scale = thumbW / srcCanvas.width;
-  const thumbH = Math.max(40, Math.round(srcCanvas.height * scale));
-
-  const tCanvas = document.createElement("canvas");
-  tCanvas.width = thumbW;
-  tCanvas.height = thumbH;
-  const tCtx = tCanvas.getContext("2d", { willReadFrequently: true });
-  tCtx.drawImage(srcCanvas, 0, 0, thumbW, thumbH);
-
-  const data = tCtx.getImageData(0, 0, thumbW, thumbH).data;
-  const lum = new Float32Array(thumbW * thumbH);
-  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    lum[p] = data[i] * 0.3 + data[i + 1] * 0.59 + data[i + 2] * 0.11;
-  }
-
-  // Focus on the central 70% vertically and 80% horizontally to ignore outer wall margins
-  const x0 = Math.floor(thumbW * 0.1);
-  const x1 = Math.ceil(thumbW * 0.9);
-  const y0 = Math.floor(thumbH * 0.15);
-  const y1 = Math.ceil(thumbH * 0.85);
-  const halfW = thumbW / 2;
-
-  const scoreAngle = (deg) => {
-    const slope = Math.tan((deg * Math.PI) / 180);
-    const proj = new Float32Array(thumbH);
-    const counts = new Uint16Array(thumbH);
-
-    for (let y = y0; y < y1; y++) {
-      const row = y * thumbW;
-      for (let x = x0; x < x1; x++) {
-        const yShift = Math.round(y - (x - halfW) * slope);
-        if (yShift >= 0 && yShift < thumbH) {
-          proj[yShift] += lum[row + x];
-          counts[yShift]++;
-        }
-      }
-    }
-
-    let energy = 0;
-    let prev = null;
-    for (let y = y0; y < y1; y++) {
-      if (counts[y] < (x1 - x0) * 0.5) continue;
-      const mean = proj[y] / counts[y];
-      if (prev !== null) {
-        const d = mean - prev;
-        energy += d * d;
-      }
-      prev = mean;
-    }
-    return energy;
-  };
-
-  let bestDeg = 0;
-  let bestScore = -1;
-  for (let deg = -10; deg <= 10; deg += 0.5) {
-    const s = scoreAngle(deg);
-    if (s > bestScore) {
-      bestScore = s;
-      bestDeg = deg;
-    }
-  }
-
-  // Fine pass around coarse winner
-  const coarseBest = bestDeg;
-  for (let deg = coarseBest - 0.6; deg <= coarseBest + 0.6; deg += 0.15) {
-    const s = scoreAngle(deg);
-    if (s > bestScore) {
-      bestScore = s;
-      bestDeg = deg;
-    }
-  }
-
-  return bestDeg;
-}
-
-async function preprocessPhoto(file, enhance) {
+async function preprocessPhoto(file, enhance = true) {
   if (
     cachedPreprocess &&
     cachedPreprocess.file === file &&
@@ -271,44 +189,23 @@ async function preprocessPhoto(file, enhance) {
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
 
-  const rawCanvas = document.createElement("canvas");
-  rawCanvas.width = width;
-  rawCanvas.height = height;
-  const rawCtx = rawCanvas.getContext("2d", { willReadFrequently: true });
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
 
-  if (enhance && "filter" in rawCtx) {
+  if (enhance && "filter" in ctx) {
     // GPU-accelerated contrast & clarity boost (<20ms)
-    rawCtx.filter = "contrast(1.15) brightness(1.01)";
-    rawCtx.drawImage(bitmap, 0, 0, width, height);
-    rawCtx.filter = "none";
+    ctx.filter = "contrast(1.15) brightness(1.01)";
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    ctx.filter = "none";
   } else {
-    rawCtx.drawImage(bitmap, 0, 0, width, height);
+    ctx.drawImage(bitmap, 0, 0, width, height);
     if (enhance) {
-      enhanceImageData(rawCtx, width, height);
+      enhanceImageData(ctx, width, height);
     }
   }
   bitmap.close();
-
-  // Auto-level tilted photos so studio headers & columns align horizontally
-  let canvas = rawCanvas;
-  let ctx = rawCtx;
-  if (enhance) {
-    const tiltDeg = detectTiltAngleDeg(rawCanvas);
-    if (Math.abs(tiltDeg) >= 0.4) {
-      const levelCanvas = document.createElement("canvas");
-      levelCanvas.width = width;
-      levelCanvas.height = height;
-      const levelCtx = levelCanvas.getContext("2d", { willReadFrequently: true });
-      levelCtx.fillStyle = "#0b1120";
-      levelCtx.fillRect(0, 0, width, height);
-      levelCtx.translate(width / 2, height / 2);
-      levelCtx.rotate((-tiltDeg * Math.PI) / 180);
-      levelCtx.drawImage(rawCanvas, -width / 2, -height / 2);
-      levelCtx.setTransform(1, 0, 0, 1, 0, 0);
-      canvas = levelCanvas;
-      ctx = levelCtx;
-    }
-  }
 
   cachedPreprocess = { file, enhance, canvas, ctx, width, height };
   return { canvas, ctx, width, height };
@@ -331,10 +228,10 @@ async function showCanvasPreview(canvas) {
 async function updatePreview() {
   if (!selectedFile) return;
   try {
-    const { canvas } = await preprocessPhoto(selectedFile, enhanceToggle.checked);
+    const { canvas } = await preprocessPhoto(selectedFile, true);
     await showCanvasPreview(canvas);
     // Start scanning the board in the background while the user types their ID
-    getOrScanBoard(selectedFile, enhanceToggle.checked, canvas).catch(() => {});
+    getOrScanBoard(selectedFile, true, canvas).catch(() => {});
   } catch {
     if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
     previewObjectUrl = URL.createObjectURL(selectedFile);
@@ -380,7 +277,7 @@ function getOcrWorkers() {
       throw new Error("OCR engine failed to load. Check your internet connection and reload.");
     }
     const opts = {
-      langPath: "https://tessdata.projectnaptha.com/4.0.0",
+      langPath: "https://tessdata.projectnaptha.com/4.0.0_fast",
       logger: () => {},
     };
     const count = Math.min(4, Math.max(2, navigator.hardwareConcurrency || 2));
@@ -1450,9 +1347,7 @@ photoInput.addEventListener("change", () => {
   if (file) handleFileSelection(file);
 });
 
-enhanceToggle.addEventListener("change", () => {
-  if (selectedFile) updatePreview();
-});
+// Removed enhanceToggle listener: enhancement is always enabled by default
 
 clearPhotoBtn.addEventListener("click", clearPhoto);
 
@@ -1493,7 +1388,7 @@ async function runCheck() {
     setStatus("Enhancing photo…");
     const { canvas, ctx, width, height } = await preprocessPhoto(
       selectedFile,
-      enhanceToggle.checked
+      true
     );
     await showCanvasPreview(canvas);
 
@@ -1502,7 +1397,7 @@ async function runCheck() {
 
     const scanHit = await findTargetIdBox(
       selectedFile,
-      enhanceToggle.checked,
+      true,
       canvas,
       targetId
     );
