@@ -9,6 +9,7 @@ const idInput = document.getElementById("user-id");
 const idError = document.getElementById("id-error");
 const uploadFieldWrap = document.getElementById("upload-field-wrap");
 const photoInput = document.getElementById("photo-input");
+const pasteBtn = document.getElementById("paste-btn");
 const photoError = document.getElementById("photo-error");
 const dropzone = document.getElementById("dropzone");
 const fileNameEl = document.getElementById("file-name");
@@ -1373,6 +1374,45 @@ clearPhotoBtn.addEventListener("click", clearPhoto);
 dropzone.addEventListener("drop", (e) => {
   const file = e.dataTransfer?.files?.[0];
   if (file) handleFileSelection(file);
+});
+
+pasteBtn.addEventListener("click", async () => {
+  if (!navigator.clipboard?.read) {
+    setFieldError(photoInput, photoError, "Clipboard image paste isn't supported in this browser — use Choose a photo instead.");
+    return;
+  }
+  try {
+    const items = await navigator.clipboard.read();
+    for (const item of items) {
+      const imgType = item.types.find((t) => t.startsWith("image/"));
+      if (imgType) {
+        const blob = await item.getType(imgType);
+        const ext = imgType.split("/")[1] || "png";
+        const file = new File([blob], `pasted-board.${ext}`, { type: imgType });
+        handleFileSelection(file);
+        return;
+      }
+    }
+    setFieldError(photoInput, photoError, "No image found in your clipboard. Copy a photo first, then tap Paste Photo.");
+  } catch {
+    setFieldError(photoInput, photoError, "Clipboard access was blocked. Allow paste or use Choose a photo.");
+  }
+});
+
+document.addEventListener("paste", (e) => {
+  if (checkerCard.hidden) return;
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) {
+        e.preventDefault();
+        handleFileSelection(file);
+        return;
+      }
+    }
+  }
 });
 
 async function runCheck() {
