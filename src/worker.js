@@ -126,6 +126,16 @@ export default {
       }
       return handleCheck(request, env);
     }
-    return env.ASSETS.fetch(request);
+    const assetRes = await env.ASSETS.fetch(request);
+    if (url.pathname === "/" || url.pathname.endsWith(".html") || url.pathname.endsWith(".js")) {
+      const headers = new Headers(assetRes.headers);
+      headers.set("cache-control", "no-cache");
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers,
+      });
+    }
+    return assetRes;
   },
 };
