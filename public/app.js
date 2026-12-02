@@ -737,8 +737,8 @@ async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
  * returning them in top-to-bottom order.
  */
 async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds, targetId, worker) {
-  const sx = Math.max(0, colBounds.left + 2);
-  const sw = Math.max(10, colBounds.colWidth - 4);
+  const sx = Math.max(0, colBounds.left + 4);
+  const sw = Math.max(10, colBounds.colWidth - 8);
   const sy = Math.max(0, studioTopY);
   const sh = Math.max(10, studioBottomY - studioTopY + 1);
 
@@ -770,16 +770,36 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
     tessedit_pageseg_mode: "6",
   });
 
-  const { data } = await worker.recognize(cCanvas);
-  const lines = data?.lines || [];
-  const items = [];
-  for (const line of lines) {
+  let { data } = await worker.recognize(cCanvas);
+  let rawLines = data?.lines || [];
+  let items = [];
+  for (const line of rawLines) {
     const digits = (line.text || "").replace(/\D/g, "");
     if (digits.length >= 3) {
       const cy = sy + ((line.bbox.y0 + line.bbox.y1) / 2 - pad) / upscale;
       items.push({ id: digits, cy });
     }
   }
+
+  // Fallback to sparse-text mode (PSM 11) if PSM 6 missed lines due to borders
+  if (items.length <= 1) {
+    await worker.setParameters({
+      tessedit_char_whitelist: "0123456789",
+      tessedit_pageseg_mode: "11",
+    });
+    ({ data } = await worker.recognize(cCanvas));
+    const words = data?.words || [];
+    items = [];
+    for (const w of words) {
+      const digits = (w.text || "").replace(/\D/g, "");
+      if (digits.length >= 3) {
+        const cy = sy + ((w.bbox.y0 + w.bbox.y1) / 2 - pad) / upscale;
+        items.push({ id: digits, cy });
+      }
+    }
+    items.sort((a, b) => a.cy - b.cy);
+  }
+
   return items;
 }
 
@@ -981,7 +1001,7 @@ form.addEventListener("submit", async (e) => {
       }
     }
 
-    const total = Math.max(finalIds.length, seg.totalPeople || 0) || "?";
+    const total = (finalIds.length >= 2 ? finalIds.length : seg.totalPeople) || "?";
     const posNum = exactIdx !== -1 ? exactIdx + 1 : seg.position;
     const pos = posNum ? ordinal(posNum) : "?";
     const headline = `You're on studio ${studioName}, there's ${total} amount of people there and you're the ${pos} in order`;
