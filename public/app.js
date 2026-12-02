@@ -628,9 +628,21 @@ function detectColumnBounds(ctx, width, box, headerBox, cellLum) {
   return { left, right, colWidth: right - left + 1 };
 }
 
+function normalizeStudioName(raw) {
+  if (!raw) return "UNKNOWN STUDIO";
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "UNKNOWN STUDIO";
+  // Fix common OCR digit/letter confusions in studio prefix codes (e.g. ASS -> A55)
+  const parts = cleaned.split(" ");
+  if (parts.length > 0 && /^A[S5]{2}$/.test(parts[0])) {
+    parts[0] = "A55";
+  }
+  return parts.join(" ");
+}
+
 /**
  * Crops the studio header, inverts white-on-dark to black-on-white,
- * binarizes cleanly with white padding, upscales 3x, and reads the studio name.
+ * upscales 3x, and reads the studio name.
  */
 async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
   if (!headerBox) return "UNKNOWN STUDIO";
@@ -689,7 +701,7 @@ async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
     text = (data?.text || "").replace(/\s+/g, " ").trim();
   }
 
-  return text || "UNKNOWN STUDIO";
+  return normalizeStudioName(text);
 }
 
 /**
@@ -911,8 +923,20 @@ form.addEventListener("submit", async (e) => {
     const annotatedCanvas = drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
     await showCanvasPreview(annotatedCanvas);
 
-    const exactIdx = idsInStudio.indexOf(targetId);
-    const total = idsInStudio.length || seg.totalPeople || "?";
+    // Ensure targetId is present in idsInStudio at seg.position if column OCR dropped it
+    let finalIds = [...idsInStudio];
+    if (!finalIds.includes(targetId) && seg.position) {
+      if (seg.totalPeople && finalIds.length === seg.totalPeople - 1) {
+        finalIds.splice(seg.position - 1, 0, targetId);
+      } else if (seg.position <= finalIds.length) {
+        finalIds[seg.position - 1] = targetId;
+      } else {
+        finalIds.push(targetId);
+      }
+    }
+
+    const exactIdx = finalIds.indexOf(targetId);
+    const total = Math.max(finalIds.length, seg.totalPeople || 0) || "?";
     const posNum = exactIdx !== -1 ? exactIdx + 1 : seg.position;
     const pos = posNum ? ordinal(posNum) : "?";
     const headline = `You're on studio ${studioName}, there's ${total} amount of people there and you're the ${pos} in order`;
@@ -921,7 +945,7 @@ form.addEventListener("submit", async (e) => {
       "success",
       headline,
       "Processed locally in your browser (blue = studio header, green = your ID).",
-      idsInStudio,
+      finalIds,
       targetId
     );
   } catch (err) {
