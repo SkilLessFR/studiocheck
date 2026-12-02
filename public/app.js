@@ -17,7 +17,7 @@ const resultSection = document.getElementById("result-section");
 let selectedFile = null;
 let previewObjectUrl = null;
 let idTouched = false;
-let ocrWorkerPromise = null;
+let ocrWorkersPromise = null;
 let cachedPreprocess = null; // { file, enhance, canvas, ctx, width, height }
 
 function ordinal(n) {
@@ -187,12 +187,19 @@ async function preprocessPhoto(file, enhance) {
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(bitmap, 0, 0, width, height);
-  bitmap.close();
 
-  if (enhance) {
-    enhanceImageData(ctx, width, height);
+  if (enhance && "filter" in ctx) {
+    // GPU-accelerated contrast & clarity boost (<20ms)
+    ctx.filter = "contrast(1.25) brightness(1.02)";
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    ctx.filter = "none";
+  } else {
+    ctx.drawImage(bitmap, 0, 0, width, height);
+    if (enhance) {
+      enhanceImageData(ctx, width, height);
+    }
   }
+  bitmap.close();
 
   cachedPreprocess = { file, enhance, canvas, ctx, width, height };
   return { canvas, ctx, width, height };
@@ -248,53 +255,55 @@ function clearPhoto() {
   setFieldError(photoInput, photoError, "");
 }
 
-function getOcrWorker() {
-  if (ocrWorkerPromise) return ocrWorkerPromise;
-  ocrWorkerPromise = (async () => {
+function getOcrWorkers() {
+  if (ocrWorkersPromise) return ocrWorkersPromise;
+  ocrWorkersPromise = (async () => {
     if (!window.Tesseract) {
       throw new Error("OCR engine failed to load. Check your internet connection and reload.");
     }
-    return window.Tesseract.createWorker("eng", 1, {
+    const opts = {
       langPath: "https://tessdata.projectnaptha.com/4.0.0_fast",
       logger: () => {},
-    });
+    };
+    return Promise.all([
+      window.Tesseract.createWorker("eng", 1, opts),
+      window.Tesseract.createWorker("eng", 1, opts),
+    ]);
   })();
-  return ocrWorkerPromise;
+  return ocrWorkersPromise;
 }
 
-// Pre-warm the fast OCR model in the background so it's ready before submit
+// Pre-warm both fast OCR workers in the background so they are ready before submit
 window.addEventListener("load", () => {
   setTimeout(() => {
-    getOcrWorker().catch(() => {
-      ocrWorkerPromise = null;
+    getOcrWorkers().catch(() => {
+      ocrWorkersPromise = null;
     });
-  }, 300);
+  }, 250);
 });
 
 /**
- * Splits the board into 2 overlapping vertical halves, upscales 1.5x,
- * and scans for numeric IDs to locate the exact (cx, cy) of targetId.
+ * Scans left and right halves of the board in parallel across 2 workers (1.35x upscale)
+ * to locate the exact (cx, cy) of targetId.
  */
-async function findTargetIdBox(canvas, targetId, worker) {
+async function findTargetIdBox(canvas, targetId, workers) {
   const { width, height } = canvas;
-  const stripCount = 2;
   const stripWidth = Math.round(width * 0.54);
-  const upscale = 1.5;
+  const upscale = 1.35;
+  const offsets = [0, width - stripWidth];
 
-  await worker.setParameters({
-    tessedit_char_whitelist: "0123456789",
-    tessedit_pageseg_mode: "11",
-  });
+  setStatus(`Scanning board in parallel for ID ${targetId}…`);
 
-  const stripCanvas = document.createElement("canvas");
-  const stripCtx = stripCanvas.getContext("2d");
+  const scanHalf = async (worker, sx) => {
+    await worker.setParameters({
+      tessedit_char_whitelist: "0123456789",
+      tessedit_pageseg_mode: "11",
+    });
 
-  for (let i = 0; i < stripCount; i++) {
-    setStatus(`Scanning board half ${i + 1}/${stripCount} for ID ${targetId}…`);
-    const sx = i === 0 ? 0 : width - stripWidth;
-
+    const stripCanvas = document.createElement("canvas");
     stripCanvas.width = Math.round(stripWidth * upscale);
     stripCanvas.height = Math.round(height * upscale);
+    const stripCtx = stripCanvas.getContext("2d");
     stripCtx.imageSmoothingEnabled = true;
     stripCtx.imageSmoothingQuality = "high";
     stripCtx.drawImage(
@@ -330,9 +339,15 @@ async function findTargetIdBox(canvas, targetId, worker) {
         };
       }
     }
-  }
+    return null;
+  };
 
-  return null;
+  const results = await Promise.all([
+    scanHalf(workers[0], offsets[0]),
+    scanHalf(workers[1], offsets[1]),
+  ]);
+
+  return results[0] || results[1] || null;
 }
 
 /**
@@ -880,9 +895,9 @@ form.addEventListener("submit", async (e) => {
     );
 
     setStatus("Loading local OCR engine…");
-    const worker = await getOcrWorker();
+    const workers = await getOcrWorkers();
 
-    const box = await findTargetIdBox(canvas, targetId, worker);
+    const box = await findTargetIdBox(canvas, targetId, workers);
     if (!box) {
       setStatus("");
       renderResult(
@@ -893,28 +908,22 @@ form.addEventListener("submit", async (e) => {
       return;
     }
 
-    setStatus("Detecting studio boundaries…");
+    setStatus("Reading studio & order…");
     const cellLum = measureCellLuminance(ctx, width, height, box);
     const seg = segmentStudioColumn(ctx, width, height, box, cellLum);
     const colBounds = detectColumnBounds(ctx, width, box, seg.headerBox, cellLum);
 
-    setStatus("Reading studio name…");
-    const studioName = await readStudioHeaderName(
-      canvas,
-      seg.headerBox,
-      colBounds,
-      worker
-    );
-
-    setStatus("Reading studio order…");
-    const idsInStudio = await readStudioColumnIds(
-      canvas,
-      seg.studioTopY,
-      seg.studioBottomY,
-      colBounds,
-      targetId,
-      worker
-    );
+    const [studioName, idsInStudio] = await Promise.all([
+      readStudioHeaderName(canvas, seg.headerBox, colBounds, workers[0]),
+      readStudioColumnIds(
+        canvas,
+        seg.studioTopY,
+        seg.studioBottomY,
+        colBounds,
+        targetId,
+        workers[1]
+      ),
+    ]);
 
     const annotatedCanvas = drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
     await showCanvasPreview(annotatedCanvas);
