@@ -1250,6 +1250,21 @@ dropzone.addEventListener("drop", (e) => {
   if (file) handleFileSelection(file);
 });
 
+async function checkWithWorkersAI(canvas, targetId) {
+  setStatus("Local OCR missed it — trying Cloudflare Workers AI…");
+  const blob = await new Promise((resolve) =>
+    canvas.toBlob(resolve, "image/jpeg", 0.9)
+  );
+  const body = new FormData();
+  body.append("id", targetId);
+  body.append("photo", blob, "board.jpg");
+
+  const res = await fetch("/api/check", { method: "POST", body });
+  if (!res.ok) return null;
+  const data = await res.json();
+  return data && data.found ? data : null;
+}
+
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
   idTouched = true;
@@ -1287,6 +1302,27 @@ form.addEventListener("submit", async (e) => {
       targetId
     );
     if (!scanHit) {
+      let aiResult = null;
+      try {
+        aiResult = await checkWithWorkersAI(canvas, targetId);
+      } catch {
+        aiResult = null;
+      }
+
+      if (aiResult) {
+        const total = aiResult.totalPeople ?? aiResult.idsInStudio?.length ?? "?";
+        const pos = aiResult.position ? ordinal(aiResult.position) : "?";
+        const studio = matchKnownStudio((aiResult.studio || "UNKNOWN STUDIO").toUpperCase());
+        renderResult(
+          "success",
+          `You're on ${studio} ${pos} in order out of ${total} people`,
+          "Analyzed via Cloudflare Workers AI fallback.",
+          aiResult.idsInStudio || [],
+          targetId
+        );
+        return;
+      }
+
       setStatus("");
       renderResult(
         "warn",
