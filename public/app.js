@@ -17,7 +17,8 @@ const resultSection = document.getElementById("result-section");
 let selectedFile = null;
 let previewObjectUrl = null;
 let idTouched = false;
-let ocrWorker = null;
+let ocrWorkerPromise = null;
+let cachedPreprocess = null; // { file, enhance, canvas, ctx, width, height }
 
 function ordinal(n) {
   const num = Number(n);
@@ -163,8 +164,21 @@ function enhanceImageData(ctx, width, height) {
 }
 
 async function preprocessPhoto(file, enhance) {
+  if (
+    cachedPreprocess &&
+    cachedPreprocess.file === file &&
+    cachedPreprocess.enhance === enhance
+  ) {
+    return {
+      canvas: cachedPreprocess.canvas,
+      ctx: cachedPreprocess.ctx,
+      width: cachedPreprocess.width,
+      height: cachedPreprocess.height,
+    };
+  }
+
   const bitmap = await createImageBitmap(file);
-  const maxDim = 2048;
+  const maxDim = 1600;
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -180,6 +194,7 @@ async function preprocessPhoto(file, enhance) {
     enhanceImageData(ctx, width, height);
   }
 
+  cachedPreprocess = { file, enhance, canvas, ctx, width, height };
   return { canvas, ctx, width, height };
 }
 
@@ -221,6 +236,7 @@ function handleFileSelection(file) {
 
 function clearPhoto() {
   selectedFile = null;
+  cachedPreprocess = null;
   photoInput.value = "";
   fileNameEl.textContent = "Choose a photo or drag it here";
   previewWrap.hidden = true;
@@ -232,27 +248,38 @@ function clearPhoto() {
   setFieldError(photoInput, photoError, "");
 }
 
-async function getOcrWorker() {
-  if (ocrWorker) return ocrWorker;
-  if (!window.Tesseract) {
-    throw new Error("OCR engine failed to load. Check your internet connection and reload.");
-  }
-  ocrWorker = await window.Tesseract.createWorker("eng", 1, {
-    logger: () => {},
-  });
-  return ocrWorker;
+function getOcrWorker() {
+  if (ocrWorkerPromise) return ocrWorkerPromise;
+  ocrWorkerPromise = (async () => {
+    if (!window.Tesseract) {
+      throw new Error("OCR engine failed to load. Check your internet connection and reload.");
+    }
+    return window.Tesseract.createWorker("eng", 1, {
+      langPath: "https://tessdata.projectnaptha.com/4.0.0_fast",
+      logger: () => {},
+    });
+  })();
+  return ocrWorkerPromise;
 }
 
+// Pre-warm the fast OCR model in the background so it's ready before submit
+window.addEventListener("load", () => {
+  setTimeout(() => {
+    getOcrWorker().catch(() => {
+      ocrWorkerPromise = null;
+    });
+  }, 300);
+});
+
 /**
- * Splits the board into overlapping vertical strips, upscales 2x,
+ * Splits the board into 2 overlapping vertical halves, upscales 1.5x,
  * and scans for numeric IDs to locate the exact (cx, cy) of targetId.
  */
 async function findTargetIdBox(canvas, targetId, worker) {
   const { width, height } = canvas;
-  const stripCount = 4;
-  const stripWidth = Math.round(width * 0.34);
-  const stepX = Math.round((width - stripWidth) / (stripCount - 1));
-  const upscale = 2;
+  const stripCount = 2;
+  const stripWidth = Math.round(width * 0.54);
+  const upscale = 1.5;
 
   await worker.setParameters({
     tessedit_char_whitelist: "0123456789",
@@ -263,11 +290,11 @@ async function findTargetIdBox(canvas, targetId, worker) {
   const stripCtx = stripCanvas.getContext("2d");
 
   for (let i = 0; i < stripCount; i++) {
-    setStatus(`Scanning columns (${i + 1}/${stripCount}) for ID ${targetId}…`);
-    const sx = i === stripCount - 1 ? width - stripWidth : i * stepX;
+    setStatus(`Scanning board half ${i + 1}/${stripCount} for ID ${targetId}…`);
+    const sx = i === 0 ? 0 : width - stripWidth;
 
-    stripCanvas.width = stripWidth * upscale;
-    stripCanvas.height = height * upscale;
+    stripCanvas.width = Math.round(stripWidth * upscale);
+    stripCanvas.height = Math.round(height * upscale);
     stripCtx.imageSmoothingEnabled = true;
     stripCtx.imageSmoothingQuality = "high";
     stripCtx.drawImage(
@@ -718,8 +745,11 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
 }
 
 function drawMatchOverlay(canvas, box, headerBox, colBounds) {
-  const ctx = canvas.getContext("2d");
-  ctx.save();
+  const out = document.createElement("canvas");
+  out.width = canvas.width;
+  out.height = canvas.height;
+  const ctx = out.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
 
   if (headerBox) {
     ctx.strokeStyle = "#3b82f6";
@@ -735,7 +765,7 @@ function drawMatchOverlay(canvas, box, headerBox, colBounds) {
   ctx.strokeStyle = "#10b981";
   ctx.lineWidth = 4;
   ctx.strokeRect(box.x0 - 6, box.y0 - 4, box.boxW + 12, box.boxH + 8);
-  ctx.restore();
+  return out;
 }
 
 function renderResult(type, headline, metaText, ids = [], targetId = "") {
@@ -886,8 +916,8 @@ form.addEventListener("submit", async (e) => {
       worker
     );
 
-    drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
-    await showCanvasPreview(canvas);
+    const annotatedCanvas = drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
+    await showCanvasPreview(annotatedCanvas);
 
     const exactIdx = idsInStudio.indexOf(targetId);
     const total = idsInStudio.length || seg.totalPeople || "?";
