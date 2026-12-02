@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/styles.css?v=12">
+  <link rel="stylesheet" href="/styles.css?v=13">
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
 </head>
 <body>
@@ -75,6 +75,7 @@
             </label>
           </div>
           <button type="button" id="paste-btn" class="secondary-btn">Paste Photo</button>
+          <div id="ios-paste-box" class="ios-paste-box" contenteditable="true" role="textbox" aria-label="Tap and paste photo here" hidden>Tap here &amp; choose Paste</div>
           <span id="photo-error" class="field-error" role="alert" hidden></span>
         </div>
 
@@ -97,6 +98,6 @@
     <section id="result-section" class="result-card" aria-live="polite" hidden></section>
   </main>
 
-  <script type="module" src="/app.js?v=12"></script>
+  <script type="module" src="/app.js?v=13"></script>
 </body>
 </html>

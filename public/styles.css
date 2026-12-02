@@ -326,6 +326,25 @@ input[type="text"][aria-invalid="true"] {
   outline-offset: 2px;
 }
 
+.ios-paste-box {
+  margin-block-start: 0.5rem;
+  min-height: 44px;
+  padding: 0.6rem 1rem;
+  border-radius: 10px;
+  border: 1px dashed var(--accent);
+  background: rgba(59, 130, 246, 0.08);
+  color: var(--muted);
+  font-size: 0.9rem;
+  text-align: center;
+  line-height: 1.5;
+}
+
+.ios-paste-box:focus {
+  outline: 3px solid #60a5fa;
+  outline-offset: 2px;
+  color: var(--text);
+}
+
 .status-text {
   margin: 0.65rem 0 0;
   font-size: 0.85rem;

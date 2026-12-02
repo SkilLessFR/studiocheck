@@ -10,6 +10,7 @@ const idError = document.getElementById("id-error");
 const uploadFieldWrap = document.getElementById("upload-field-wrap");
 const photoInput = document.getElementById("photo-input");
 const pasteBtn = document.getElementById("paste-btn");
+const iosPasteBox = document.getElementById("ios-paste-box");
 const photoError = document.getElementById("photo-error");
 const dropzone = document.getElementById("dropzone");
 const fileNameEl = document.getElementById("file-name");
@@ -250,6 +251,7 @@ function handleFileSelection(file) {
   cachedBoardScan = null;
   fileNameEl.textContent = file.name;
   validatePhoto();
+  iosPasteBox.hidden = true;
   uploadFieldWrap.hidden = true;
   submitBtn.hidden = false;
   // Auto-run check immediately upon upload when an ID is saved
@@ -261,6 +263,7 @@ function clearPhoto() {
   cachedPreprocess = null;
   cachedBoardScan = null;
   uploadFieldWrap.hidden = false;
+  iosPasteBox.hidden = true;
   submitBtn.hidden = true;
   photoInput.value = "";
   fileNameEl.textContent = "Choose a photo or drag it here";
@@ -1378,7 +1381,8 @@ dropzone.addEventListener("drop", (e) => {
 
 pasteBtn.addEventListener("click", async () => {
   if (!navigator.clipboard?.read) {
-    setFieldError(photoInput, photoError, "Clipboard image paste isn't supported in this browser — use Choose a photo instead.");
+    iosPasteBox.hidden = false;
+    iosPasteBox.focus();
     return;
   }
   try {
@@ -1389,14 +1393,23 @@ pasteBtn.addEventListener("click", async () => {
         const blob = await item.getType(imgType);
         const ext = imgType.split("/")[1] || "png";
         const file = new File([blob], `pasted-board.${ext}`, { type: imgType });
+        iosPasteBox.hidden = true;
         handleFileSelection(file);
         return;
       }
     }
     setFieldError(photoInput, photoError, "No image found in your clipboard. Copy a photo first, then tap Paste Photo.");
   } catch {
-    setFieldError(photoInput, photoError, "Clipboard access was blocked. Allow paste or use Choose a photo.");
+    // On iOS Safari / PWA where clipboard.read() is blocked, reveal native Paste target
+    setFieldError(photoInput, photoError, "");
+    iosPasteBox.hidden = false;
+    iosPasteBox.focus();
   }
+});
+
+iosPasteBox.addEventListener("input", () => {
+  // Prevent accidental typing in the paste target
+  iosPasteBox.textContent = "Tap here & choose Paste";
 });
 
 document.addEventListener("paste", (e) => {
