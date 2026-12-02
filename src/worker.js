@@ -63,6 +63,15 @@ function normalizeResult(raw, targetId) {
   };
 }
 
+function uint8ToBase64(bytes) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 async function handleCheck(request, env) {
   if (!env.AI) {
     return jsonResponse({ error: "Workers AI binding is not configured." }, 503);
@@ -94,19 +103,28 @@ async function handleCheck(request, env) {
 
   try {
     const bytes = new Uint8Array(buffer);
-    const result = await env.AI.run("@cf/meta/llama-3.2-11b-vision-instruct", {
+    const mimeType = photo.type || "image/jpeg";
+    const dataUrl = `data:${mimeType};base64,${uint8ToBase64(bytes)}`;
+
+    const result = await env.AI.run("@cf/mistralai/mistral-small-3.1-24b-instruct", {
       messages: [
         {
           role: "user",
-          content: buildVisionPrompt(targetId),
+          content: [
+            { type: "text", text: buildVisionPrompt(targetId) },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
         },
       ],
-      image: [...bytes],
       max_tokens: 450,
       temperature: 0,
     });
 
-    const text = result?.response || result?.text || "";
+    const text =
+      result?.choices?.[0]?.message?.content ||
+      result?.response ||
+      result?.text ||
+      "";
     const parsed = normalizeResult(extractJsonFromText(text), targetId);
     return jsonResponse({ ...parsed, provider: "workers-ai" });
   } catch (err) {
