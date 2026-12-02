@@ -663,17 +663,34 @@ async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
   hCtx.imageSmoothingQuality = "high";
   hCtx.drawImage(canvas, sx, sy, sw, sh, pad, pad, sw * upscale, sh * upscale);
 
-  // Smoothly invert white-on-dark header text into dark-on-light without clipping strokes
+  // Smoothly invert white-on-dark header text into dark-on-white background
   const img = hCtx.getImageData(pad, pad, sw * upscale, sh * upscale);
   const d = img.data;
   const invLums = new Uint8Array(d.length / 4);
-  let minL = 255;
-  let maxL = 0;
+  const hist = new Uint32Array(256);
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
     const inv = 255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8);
     invLums[p] = inv;
-    if (inv < minL) minL = inv;
-    if (inv > maxL) maxL = inv;
+    hist[inv]++;
+  }
+  const total = invLums.length;
+  let acc = 0;
+  let minL = 0;
+  let maxL = 255;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= total * 0.03) {
+      minL = i;
+      break;
+    }
+  }
+  acc = 0;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= total * 0.7) {
+      maxL = i;
+      break;
+    }
   }
   const span = Math.max(20, maxL - minL);
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
@@ -747,7 +764,7 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
   const ids = [];
   for (const line of lines) {
     const digits = (line.text || "").replace(/\D/g, "");
-    if (digits.length >= 2) {
+    if (digits.length >= 3) {
       ids.push(digits);
     }
   }
