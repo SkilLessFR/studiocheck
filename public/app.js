@@ -288,6 +288,66 @@ window.addEventListener("load", () => {
 });
 
 /**
+ * Fast grayscale + 3x3 unsharp-mask sharpening on an OCR strip canvas.
+ * Improves digit recognition on low-res, blurry, or unevenly lit photos
+ * without altering the color canvas used for header/cell segmentation.
+ */
+function sharpenStripForOcr(ctx, width, height) {
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const src = imgData.data;
+  const total = width * height;
+  const gray = new Uint8Array(total);
+  const hist = new Uint32Array(256);
+
+  for (let i = 0, p = 0; i < src.length; i += 4, p++) {
+    const lum = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
+    gray[p] = lum;
+    hist[lum]++;
+  }
+
+  let acc = 0;
+  let minL = 0;
+  let maxL = 255;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= total * 0.01) {
+      minL = i;
+      break;
+    }
+  }
+  acc = 0;
+  for (let i = 255; i >= 0; i--) {
+    acc += hist[i];
+    if (acc >= total * 0.01) {
+      maxL = i;
+      break;
+    }
+  }
+  const scale = 255 / Math.max(32, maxL - minL);
+  const stretched = new Uint8Array(total);
+  for (let p = 0; p < total; p++) {
+    stretched[p] = Math.min(255, Math.max(0, Math.round((gray[p] - minL) * scale)));
+  }
+
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const p = row + x;
+      const sharp =
+        stretched[p] * 2 -
+        (stretched[p - 1] + stretched[p + 1] + stretched[p - width] + stretched[p + width]) * 0.25;
+      const v = Math.min(255, Math.max(0, Math.round(sharp)));
+      const idx = p * 4;
+      src[idx] = v;
+      src[idx + 1] = v;
+      src[idx + 2] = v;
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+}
+
+/**
  * Scans both halves of the board in parallel and returns all recognized IDs
  * with their bounding boxes. Cached per (file, enhance) so background pre-scan
  * and repeat lookups are instantaneous.
@@ -306,7 +366,9 @@ function getOrScanBoard(file, enhance, canvas) {
     const { width, height } = canvas;
     const stripWidth = Math.round(width * 0.54);
     const offsets = [0, width - stripWidth];
-    const fastUpscale = width >= 1400 ? 1.05 : 1.35;
+    const isLowRes = width < 1150 || height < 750;
+    const fastUpscale = isLowRes ? 2.0 : width >= 1400 ? 1.05 : 1.35;
+    const fallbackUpscale = isLowRes ? 3.0 : 2.1;
 
     const scanHalf = async (worker, sx, upscale) => {
       await worker.setParameters({
@@ -317,7 +379,7 @@ function getOrScanBoard(file, enhance, canvas) {
       const stripCanvas = document.createElement("canvas");
       stripCanvas.width = Math.round(stripWidth * upscale);
       stripCanvas.height = Math.round(height * upscale);
-      const stripCtx = stripCanvas.getContext("2d");
+      const stripCtx = stripCanvas.getContext("2d", { willReadFrequently: true });
       stripCtx.imageSmoothingEnabled = true;
       stripCtx.imageSmoothingQuality = "high";
       stripCtx.drawImage(
@@ -331,6 +393,10 @@ function getOrScanBoard(file, enhance, canvas) {
         stripCanvas.width,
         stripCanvas.height
       );
+
+      if (enhance) {
+        sharpenStripForOcr(stripCtx, stripCanvas.width, stripCanvas.height);
+      }
 
       const { data } = await worker.recognize(stripCanvas);
       const words = data?.words || [];
@@ -362,7 +428,7 @@ function getOrScanBoard(file, enhance, canvas) {
       scanHalf(workers[1], offsets[1], fastUpscale),
     ]);
 
-    return { leftWords, rightWords, scanHalf, workers, offsets };
+    return { leftWords, rightWords, scanHalf, workers, offsets, fallbackUpscale };
   })();
 
   cachedBoardScan = { file, enhance, promise };
@@ -378,11 +444,11 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     if (match) return { box: match, halfWords };
   }
 
-  // Fallback high-res 2.1x pass only if missed in fast pass
-  setStatus(`Retrying high-res scan for ID ${targetId}…`);
+  // Fallback high-res pass only if missed in fast pass
+  setStatus(`Retrying high-res scan (${board.fallbackUpscale}x) for ID ${targetId}…`);
   const [hiLeft, hiRight] = await Promise.all([
-    board.scanHalf(board.workers[0], board.offsets[0], 2.1),
-    board.scanHalf(board.workers[1], board.offsets[1], 2.1),
+    board.scanHalf(board.workers[0], board.offsets[0], board.fallbackUpscale),
+    board.scanHalf(board.workers[1], board.offsets[1], board.fallbackUpscale),
   ]);
   for (const halfWords of [hiLeft, hiRight]) {
     const match = halfWords.find((w) => w.id === targetId);
