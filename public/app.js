@@ -639,6 +639,121 @@ function detectColumnBounds(ctx, width, box, headerBox, cellLum) {
   return { left, right, colWidth: right - left + 1 };
 }
 
+const KNOWN_STUDIOS = [
+  "ROOBET(CHECK CORP B)",
+  "S1 ROOBET(CHECK CORP B)",
+  "S33 SUB DUTCH",
+  "S11 DEDICATED",
+  "ONE(ENG)",
+  "R14/35 VIP DELUXE",
+  "S14 DEDICATED",
+  "POKER",
+  "AMERICAN RW",
+  "RWA26",
+  "RWA24",
+  "A42RW",
+  "RW14.2",
+  "RWA17",
+  "A81",
+  "A27 STAKE RW",
+  "LEO VEGAS A19",
+  "A26 SUB KOR UNIF",
+  "A39/A38HR DEDICATED",
+  "S23/24 VIP",
+  "A40VIP DEDICATED",
+  "TOP CARD SUB A15",
+  "A42 DEDICATED",
+  "A40HR",
+  "A62/A63/A64 BETSSON",
+  "A77 BETSSON+A50",
+  "A73 CASHOUT HR+A72.2 DEDICATED",
+  "STUDIO A79.1 HR DEDICATED",
+  "A85",
+  "FLUTTER 4TH FLOOR",
+  "A55 FLUTTER BJ",
+  "A78+A57 ROMANIAN",
+  "A74FLT",
+  "A55-GENERIC",
+  "ROMANIAN S4",
+  "NCNS ENG",
+  "S9 ENGLISH",
+  "S2 CO GENERIC BJ",
+  "S41 ENTAIN BJ",
+  "GP TO PRIVE",
+  "GP TO GSH",
+  "NO STUDIO",
+  "TR ENG",
+  "PART-TIME ENG A2",
+  "A34 GENERIC BJ",
+  "A12 GENERIC BJ",
+  "S23.4 GENERIC BJ",
+  "S52",
+  "A37SP GENERIC BJ",
+  "A47 GENERIC BJ",
+  "A52 GENERIC BJ",
+  "A67/A68 CASH OUT GENERIC BJ",
+  "A72.1 CO GENERIC BJ",
+  "A76",
+  "STUDIO A79.2 GENERIC BJ",
+  "A80 GENERIC BJ",
+  "S30",
+  "A38SP GENERIC BJ",
+  "S27",
+  "A39SP GENERIC BJ",
+  "S24HR",
+  "A41SP GENERIC BJ",
+  "A42CL GENERIC BJ",
+  "A82",
+  "S11 GENERIC",
+  "RUSSIAN CO",
+  "GREEK A11.2",
+  "A20 DUTCH A20.1",
+  "A33 TURKISH",
+  "ITALIAN",
+  "GERMAN A21",
+  "SPANISH A20.2",
+  "A71 SEOTDA",
+  "SWEDISH",
+];
+
+function levenshtein(a, b) {
+  const m = a.length;
+  const n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      );
+    }
+  }
+  return dp[m][n];
+}
+
+function matchKnownStudio(candidate) {
+  if (!candidate || candidate === "UNKNOWN STUDIO") return candidate;
+  if (KNOWN_STUDIOS.includes(candidate)) return candidate;
+
+  let best = null;
+  let bestScore = 0;
+  for (const known of KNOWN_STUDIOS) {
+    const maxLen = Math.max(candidate.length, known.length);
+    const dist = levenshtein(candidate, known);
+    const sim = 1 - dist / maxLen;
+    if (sim > bestScore) {
+      bestScore = sim;
+      best = known;
+    }
+  }
+
+  return best && bestScore >= 0.58 ? best : candidate;
+}
+
 function normalizeStudioName(raw) {
   if (!raw) return "UNKNOWN STUDIO";
   const cleaned = raw.replace(/\s+/g, " ").trim();
@@ -654,7 +769,7 @@ function normalizeStudioName(raw) {
     }
     return token;
   });
-  return parts.join(" ");
+  return matchKnownStudio(parts.join(" "));
 }
 
 /**
@@ -725,6 +840,16 @@ async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
 
   let { data } = await worker.recognize(hCanvas);
   let text = (data?.text || "").replace(/\s+/g, " ").trim();
+
+  if (!text || text.length <= 2) {
+    await worker.setParameters({
+      tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 /+().-",
+      tessedit_pageseg_mode: "8",
+    });
+    ({ data } = await worker.recognize(hCanvas));
+    const alt = (data?.text || "").replace(/\s+/g, " ").trim();
+    if (alt.length > text.length) text = alt;
+  }
 
   if (!text) {
     await worker.setParameters({
