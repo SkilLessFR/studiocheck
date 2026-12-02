@@ -190,7 +190,7 @@ async function preprocessPhoto(file, enhance) {
 
   if (enhance && "filter" in ctx) {
     // GPU-accelerated contrast & clarity boost (<20ms)
-    ctx.filter = "contrast(1.25) brightness(1.02)";
+    ctx.filter = "contrast(1.15) brightness(1.01)";
     ctx.drawImage(bitmap, 0, 0, width, height);
     ctx.filter = "none";
   } else {
@@ -639,7 +639,7 @@ async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
   const sy = Math.max(0, headerBox.y0 - 1);
   const sh = Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 + 3);
 
-  const upscale = 4;
+  const upscale = 3;
   const pad = 20;
   const hCanvas = document.createElement("canvas");
   hCanvas.width = sw * upscale + pad * 2;
@@ -651,34 +651,17 @@ async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
   hCtx.imageSmoothingQuality = "high";
   hCtx.drawImage(canvas, sx, sy, sw, sh, pad, pad, sw * upscale, sh * upscale);
 
-  // Invert white-on-dark header text into dark-on-light and contrast-stretch adaptively
+  // Smoothly invert white-on-dark header text into dark-on-light without clipping strokes
   const img = hCtx.getImageData(pad, pad, sw * upscale, sh * upscale);
   const d = img.data;
   const invLums = new Uint8Array(d.length / 4);
-  const hist = new Uint32Array(256);
+  let minL = 255;
+  let maxL = 0;
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
     const inv = 255 - ((d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8);
     invLums[p] = inv;
-    hist[inv]++;
-  }
-  const total = invLums.length;
-  let acc = 0;
-  let minL = 0;
-  let maxL = 255;
-  for (let i = 0; i < 256; i++) {
-    acc += hist[i];
-    if (acc >= total * 0.02) {
-      minL = i;
-      break;
-    }
-  }
-  acc = 0;
-  for (let i = 255; i >= 0; i--) {
-    acc += hist[i];
-    if (acc >= total * 0.02) {
-      maxL = i;
-      break;
-    }
+    if (inv < minL) minL = inv;
+    if (inv > maxL) maxL = inv;
   }
   const span = Math.max(20, maxL - minL);
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
