@@ -772,14 +772,15 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
 
   const { data } = await worker.recognize(cCanvas);
   const lines = data?.lines || [];
-  const ids = [];
+  const items = [];
   for (const line of lines) {
     const digits = (line.text || "").replace(/\D/g, "");
     if (digits.length >= 3) {
-      ids.push(digits);
+      const cy = sy + ((line.bbox.y0 + line.bbox.y1) / 2 - pad) / upscale;
+      items.push({ id: digits, cy });
     }
   }
-  return ids;
+  return items;
 }
 
 function drawMatchOverlay(canvas, box, headerBox, colBounds) {
@@ -936,7 +937,7 @@ form.addEventListener("submit", async (e) => {
     const seg = segmentStudioColumn(ctx, width, height, box, cellLum);
     const colBounds = detectColumnBounds(ctx, width, box, seg.headerBox, cellLum);
 
-    const [studioName, idsInStudio] = await Promise.all([
+    const [studioName, columnItems] = await Promise.all([
       readStudioHeaderName(canvas, seg.headerBox, colBounds, workers[0]),
       readStudioColumnIds(
         canvas,
@@ -951,19 +952,35 @@ form.addEventListener("submit", async (e) => {
     const annotatedCanvas = drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
     await showCanvasPreview(annotatedCanvas);
 
-    // Ensure targetId is present in idsInStudio at seg.position if column OCR dropped it
-    let finalIds = [...idsInStudio];
-    if (!finalIds.includes(targetId) && seg.position) {
-      if (seg.totalPeople && finalIds.length === seg.totalPeople - 1) {
-        finalIds.splice(seg.position - 1, 0, targetId);
-      } else if (seg.position <= finalIds.length) {
-        finalIds[seg.position - 1] = targetId;
+    // Match targetId by exact string or by closest vertical center (cy) in columnItems
+    const finalIds = columnItems.map((item) => item.id);
+    let exactIdx = finalIds.indexOf(targetId);
+    if (exactIdx === -1 && columnItems.length > 0) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      columnItems.forEach((item, idx) => {
+        const d = Math.abs(item.cy - box.cy);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = idx;
+        }
+      });
+      const estLineH = Math.max(10, box.boxH * 1.4);
+      if (bestDist <= estLineH) {
+        finalIds[bestIdx] = targetId;
+        exactIdx = bestIdx;
       } else {
-        finalIds.push(targetId);
+        const insertIdx = columnItems.findIndex((item) => item.cy > box.cy);
+        if (insertIdx === -1) {
+          finalIds.push(targetId);
+          exactIdx = finalIds.length - 1;
+        } else {
+          finalIds.splice(insertIdx, 0, targetId);
+          exactIdx = insertIdx;
+        }
       }
     }
 
-    const exactIdx = finalIds.indexOf(targetId);
     const total = Math.max(finalIds.length, seg.totalPeople || 0) || "?";
     const posNum = exactIdx !== -1 ? exactIdx + 1 : seg.position;
     const pos = posNum ? ordinal(posNum) : "?";
