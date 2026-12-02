@@ -6,10 +6,12 @@ const photoError = document.getElementById("photo-error");
 const dropzone = document.getElementById("dropzone");
 const fileNameEl = document.getElementById("file-name");
 const enhanceToggle = document.getElementById("enhance-toggle");
-const aiOnlyToggle = document.getElementById("ai-only-toggle");
 const previewWrap = document.getElementById("preview-wrap");
+const previewStage = document.getElementById("preview-stage");
 const previewImg = document.getElementById("preview-img");
+const cropBoxEl = document.getElementById("crop-box");
 const previewMeta = document.getElementById("preview-meta");
+const resetCropBtn = document.getElementById("reset-crop");
 const clearPhotoBtn = document.getElementById("clear-photo");
 const submitBtn = document.getElementById("submit-btn");
 const statusText = document.getElementById("status-text");
@@ -19,8 +21,9 @@ let selectedFile = null;
 let previewObjectUrl = null;
 let idTouched = false;
 let ocrWorkersPromise = null;
-let cachedPreprocess = null; // { file, enhance, canvas, ctx, width, height }
-let cachedBoardScan = null; // { file, enhance, promise }
+let cachedPreprocess = null; // { file, enhance, cropKey, canvas, ctx, width, height }
+let cachedBoardScan = null; // { file, enhance, cropKey, promise }
+let activeCrop = null; // null or { x, y, w, h } normalized 0..1 of original image
 
 function ordinal(n) {
   const num = Number(n);
@@ -165,11 +168,19 @@ function enhanceImageData(ctx, width, height) {
   ctx.putImageData(imgData, 0, 0);
 }
 
+function getCropKey() {
+  return activeCrop
+    ? `${activeCrop.x.toFixed(4)},${activeCrop.y.toFixed(4)},${activeCrop.w.toFixed(4)},${activeCrop.h.toFixed(4)}`
+    : "full";
+}
+
 async function preprocessPhoto(file, enhance) {
+  const cropKey = getCropKey();
   if (
     cachedPreprocess &&
     cachedPreprocess.file === file &&
-    cachedPreprocess.enhance === enhance
+    cachedPreprocess.enhance === enhance &&
+    cachedPreprocess.cropKey === cropKey
   ) {
     return {
       canvas: cachedPreprocess.canvas,
@@ -180,10 +191,15 @@ async function preprocessPhoto(file, enhance) {
   }
 
   const bitmap = await createImageBitmap(file);
+  const srcX = activeCrop ? Math.round(activeCrop.x * bitmap.width) : 0;
+  const srcY = activeCrop ? Math.round(activeCrop.y * bitmap.height) : 0;
+  const srcW = activeCrop ? Math.max(20, Math.round(activeCrop.w * bitmap.width)) : bitmap.width;
+  const srcH = activeCrop ? Math.max(20, Math.round(activeCrop.h * bitmap.height)) : bitmap.height;
+
   const maxDim = 1600;
-  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-  const width = Math.max(1, Math.round(bitmap.width * scale));
-  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+  const width = Math.max(1, Math.round(srcW * scale));
+  const height = Math.max(1, Math.round(srcH * scale));
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -193,17 +209,17 @@ async function preprocessPhoto(file, enhance) {
   if (enhance && "filter" in ctx) {
     // GPU-accelerated contrast & clarity boost (<20ms)
     ctx.filter = "contrast(1.15) brightness(1.01)";
-    ctx.drawImage(bitmap, 0, 0, width, height);
+    ctx.drawImage(bitmap, srcX, srcY, srcW, srcH, 0, 0, width, height);
     ctx.filter = "none";
   } else {
-    ctx.drawImage(bitmap, 0, 0, width, height);
+    ctx.drawImage(bitmap, srcX, srcY, srcW, srcH, 0, 0, width, height);
     if (enhance) {
       enhanceImageData(ctx, width, height);
     }
   }
   bitmap.close();
 
-  cachedPreprocess = { file, enhance, canvas, ctx, width, height };
+  cachedPreprocess = { file, enhance, cropKey, canvas, ctx, width, height };
   return { canvas, ctx, width, height };
 }
 
@@ -223,13 +239,12 @@ async function showCanvasPreview(canvas) {
 
 async function updatePreview() {
   if (!selectedFile) return;
+  resetCropBtn.hidden = !activeCrop;
   try {
     const { canvas } = await preprocessPhoto(selectedFile, enhanceToggle.checked);
     await showCanvasPreview(canvas);
     // Start scanning the board in the background while the user types their ID
-    if (!aiOnlyToggle.checked) {
-      getOrScanBoard(selectedFile, enhanceToggle.checked, canvas).catch(() => {});
-    }
+    getOrScanBoard(selectedFile, enhanceToggle.checked, canvas).catch(() => {});
   } catch {
     if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
     previewObjectUrl = URL.createObjectURL(selectedFile);
@@ -242,6 +257,8 @@ async function updatePreview() {
 function handleFileSelection(file) {
   if (!file) return;
   selectedFile = file;
+  activeCrop = null;
+  cachedPreprocess = null;
   cachedBoardScan = null;
   fileNameEl.textContent = file.name;
   validatePhoto();
@@ -250,8 +267,11 @@ function handleFileSelection(file) {
 
 function clearPhoto() {
   selectedFile = null;
+  activeCrop = null;
   cachedPreprocess = null;
   cachedBoardScan = null;
+  resetCropBtn.hidden = true;
+  cropBoxEl.hidden = true;
   photoInput.value = "";
   fileNameEl.textContent = "Choose a photo or drag it here";
   previewWrap.hidden = true;
@@ -358,10 +378,12 @@ function normalizeDisplayStripForOcr(ctx, width, height) {
  * and repeat lookups are instantaneous.
  */
 function getOrScanBoard(file, enhance, canvas) {
+  const cropKey = getCropKey();
   if (
     cachedBoardScan &&
     cachedBoardScan.file === file &&
-    cachedBoardScan.enhance === enhance
+    cachedBoardScan.enhance === enhance &&
+    cachedBoardScan.cropKey === cropKey
   ) {
     return cachedBoardScan.promise;
   }
@@ -438,7 +460,7 @@ function getOrScanBoard(file, enhance, canvas) {
     return { leftWords, rightWords, scanRegion, workers, width, height, fallbackUpscale };
   })();
 
-  cachedBoardScan = { file, enhance, promise };
+  cachedBoardScan = { file, enhance, cropKey, promise };
   return promise;
 }
 
@@ -1253,22 +1275,81 @@ dropzone.addEventListener("drop", (e) => {
   if (file) handleFileSelection(file);
 });
 
-async function checkWithWorkersAI(canvas, targetId) {
-  setStatus("Analyzing photo with Cloudflare Workers AI…");
-  const blob = await new Promise((resolve) =>
-    canvas.toBlob(resolve, "image/jpeg", 0.9)
-  );
-  const body = new FormData();
-  body.append("id", targetId);
-  body.append("photo", blob, "board.jpg");
-
-  const res = await fetch("/api/check", { method: "POST", body });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Workers AI error (${res.status})`);
-  }
-  return data && data.found ? data : null;
+function getRenderedImageBox(imgEl) {
+  const rect = imgEl.getBoundingClientRect();
+  const natW = imgEl.naturalWidth || 1;
+  const natH = imgEl.naturalHeight || 1;
+  const scale = Math.min(rect.width / natW, rect.height / natH);
+  const drawW = natW * scale;
+  const drawH = natH * scale;
+  const offsetX = (rect.width - drawW) / 2;
+  const offsetY = (rect.height - drawH) / 2;
+  return { rect, drawW, drawH, offsetX, offsetY };
 }
+
+let dragStart = null;
+
+previewStage.addEventListener("pointerdown", (e) => {
+  if (!selectedFile || !previewImg.naturalWidth) return;
+  const info = getRenderedImageBox(previewImg);
+  const lx = Math.min(Math.max(0, e.clientX - info.rect.left - info.offsetX), info.drawW);
+  const ly = Math.min(Math.max(0, e.clientY - info.rect.top - info.offsetY), info.drawH);
+  dragStart = { lx, ly, info };
+  cropBoxEl.style.left = `${info.offsetX + lx}px`;
+  cropBoxEl.style.top = `${info.offsetY + ly}px`;
+  cropBoxEl.style.width = "0px";
+  cropBoxEl.style.height = "0px";
+  cropBoxEl.hidden = false;
+  previewStage.setPointerCapture(e.pointerId);
+});
+
+previewStage.addEventListener("pointermove", (e) => {
+  if (!dragStart) return;
+  const { info } = dragStart;
+  const cx = Math.min(Math.max(0, e.clientX - info.rect.left - info.offsetX), info.drawW);
+  const cy = Math.min(Math.max(0, e.clientY - info.rect.top - info.offsetY), info.drawH);
+  const left = Math.min(dragStart.lx, cx);
+  const top = Math.min(dragStart.ly, cy);
+  const w = Math.abs(cx - dragStart.lx);
+  const h = Math.abs(cy - dragStart.ly);
+  cropBoxEl.style.left = `${info.offsetX + left}px`;
+  cropBoxEl.style.top = `${info.offsetY + top}px`;
+  cropBoxEl.style.width = `${w}px`;
+  cropBoxEl.style.height = `${h}px`;
+});
+
+previewStage.addEventListener("pointerup", (e) => {
+  if (!dragStart) return;
+  const { info } = dragStart;
+  const cx = Math.min(Math.max(0, e.clientX - info.rect.left - info.offsetX), info.drawW);
+  const cy = Math.min(Math.max(0, e.clientY - info.rect.top - info.offsetY), info.drawH);
+  const left = Math.min(dragStart.lx, cx);
+  const top = Math.min(dragStart.ly, cy);
+  const w = Math.abs(cx - dragStart.lx);
+  const h = Math.abs(cy - dragStart.ly);
+  dragStart = null;
+  cropBoxEl.hidden = true;
+
+  if (w >= 24 && h >= 24) {
+    const base = activeCrop || { x: 0, y: 0, w: 1, h: 1 };
+    activeCrop = {
+      x: base.x + (left / info.drawW) * base.w,
+      y: base.y + (top / info.drawH) * base.h,
+      w: (w / info.drawW) * base.w,
+      h: (h / info.drawH) * base.h,
+    };
+    cachedPreprocess = null;
+    cachedBoardScan = null;
+    updatePreview();
+  }
+});
+
+resetCropBtn.addEventListener("click", () => {
+  activeCrop = null;
+  cachedPreprocess = null;
+  cachedBoardScan = null;
+  updatePreview();
+});
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1297,29 +1378,6 @@ form.addEventListener("submit", async (e) => {
       enhanceToggle.checked
     );
 
-    if (aiOnlyToggle.checked) {
-      const aiResult = await checkWithWorkersAI(canvas, targetId);
-      if (aiResult) {
-        const total = aiResult.totalPeople ?? aiResult.idsInStudio?.length ?? "?";
-        const pos = aiResult.position ? ordinal(aiResult.position) : "?";
-        const studio = matchKnownStudio((aiResult.studio || "UNKNOWN STUDIO").toUpperCase());
-        renderResult(
-          "success",
-          `You're on ${studio} ${pos} in order out of ${total} people`,
-          "Analyzed via Cloudflare Workers AI.",
-          aiResult.idsInStudio || [],
-          targetId
-        );
-      } else {
-        renderResult(
-          "warn",
-          `ID ${targetId} was not found by Workers AI on this photo.`,
-          "Try unchecking 'Use Cloudflare Workers AI only' to run local OCR, or use a clearer shot."
-        );
-      }
-      return;
-    }
-
     setStatus("Loading local OCR engine…");
     const workers = await getOcrWorkers();
 
@@ -1330,32 +1388,11 @@ form.addEventListener("submit", async (e) => {
       targetId
     );
     if (!scanHit) {
-      let aiResult = null;
-      try {
-        aiResult = await checkWithWorkersAI(canvas, targetId);
-      } catch {
-        aiResult = null;
-      }
-
-      if (aiResult) {
-        const total = aiResult.totalPeople ?? aiResult.idsInStudio?.length ?? "?";
-        const pos = aiResult.position ? ordinal(aiResult.position) : "?";
-        const studio = matchKnownStudio((aiResult.studio || "UNKNOWN STUDIO").toUpperCase());
-        renderResult(
-          "success",
-          `You're on ${studio} ${pos} in order out of ${total} people`,
-          "Analyzed via Cloudflare Workers AI fallback.",
-          aiResult.idsInStudio || [],
-          targetId
-        );
-        return;
-      }
-
       setStatus("");
       renderResult(
         "warn",
         `ID ${targetId} was not found on this photo.`,
-        "Try keeping enhancement enabled or taking a straighter, closer shot of the screen."
+        "Tip: drag a box on the preview to crop closer to your section, or take a closer shot of the screen."
       );
       return;
     }

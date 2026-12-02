@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>StudioCheck — Find Your Studio</title>
-  <link rel="stylesheet" href="/styles.css?v=2">
+  <link rel="stylesheet" href="/styles.css?v=3">
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
 </head>
 <body>
@@ -67,18 +67,21 @@
             <input type="checkbox" id="enhance-toggle" name="enhance" checked>
             <label for="enhance-toggle">Enhance contrast &amp; sharpness (recommended for glare/angles)</label>
           </div>
-          <div class="checkbox-field">
-            <input type="checkbox" id="ai-only-toggle" name="aiOnly">
-            <label for="ai-only-toggle">Use Cloudflare Workers AI only (skip local OCR)</label>
-          </div>
         </div>
 
         <div id="preview-wrap" class="preview-wrap" hidden>
           <div class="preview-header">
             <span class="preview-label">Preview <span id="preview-meta" class="preview-meta"></span></span>
-            <button type="button" id="clear-photo" class="link-btn">Remove</button>
+            <div class="preview-actions">
+              <button type="button" id="reset-crop" class="link-btn" hidden>Reset crop</button>
+              <button type="button" id="clear-photo" class="link-btn">Remove</button>
+            </div>
           </div>
-          <img id="preview-img" class="preview-img" alt="Preview of uploaded attendance screen">
+          <div id="preview-stage" class="preview-stage">
+            <img id="preview-img" class="preview-img" alt="Preview of uploaded attendance screen" draggable="false">
+            <div id="crop-box" class="crop-box" hidden></div>
+          </div>
+          <p class="hint crop-hint">Tip: drag across the preview to crop closer to your section for faster, sharper results.</p>
         </div>
 
         <button type="submit" id="submit-btn" class="primary-btn">
@@ -92,6 +95,6 @@
     <section id="result-section" class="result-card" aria-live="polite" hidden></section>
   </main>
 
-  <script type="module" src="/app.js?v=2"></script>
+  <script type="module" src="/app.js?v=3"></script>
 </body>
 </html>
