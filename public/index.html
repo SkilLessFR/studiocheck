@@ -4,7 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>StudioCheck — Find Your Studio</title>
-  <link rel="stylesheet" href="/styles.css?v=4">
+  <meta name="theme-color" content="#0b1120">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/styles.css?v=5">
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
 </head>
 <body>
@@ -19,7 +21,12 @@
       <h2 id="form-heading" class="visually-hidden">Check your studio</h2>
 
       <form id="check-form" novalidate>
-        <div class="field">
+        <div id="saved-id-bar" class="saved-id-bar" hidden>
+          <span class="saved-id-text">Saved ID: <strong id="saved-id-value"></strong></span>
+          <button type="button" id="change-id-btn" class="link-btn">Change</button>
+        </div>
+
+        <div id="id-field-wrap" class="field">
           <label for="user-id">ID to look up <span aria-hidden="true">*</span></label>
           <input
             type="text"
@@ -36,7 +43,7 @@
             aria-describedby="id-help id-error"
             required
           >
-          <span id="id-help" class="hint">Enter the 3–5 digit numeric ID shown on the board.</span>
+          <span id="id-help" class="hint">Saved locally on your device after your first check.</span>
           <span id="id-error" class="field-error" role="alert" hidden></span>
         </div>
 
@@ -88,6 +95,6 @@
     <section id="result-section" class="result-card" aria-live="polite" hidden></section>
   </main>
 
-  <script type="module" src="/app.js?v=4"></script>
+  <script type="module" src="/app.js?v=5"></script>
 </body>
 </html>

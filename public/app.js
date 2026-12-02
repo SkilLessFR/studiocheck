@@ -1,4 +1,8 @@
 const form = document.getElementById("check-form");
+const savedIdBar = document.getElementById("saved-id-bar");
+const savedIdValue = document.getElementById("saved-id-value");
+const changeIdBtn = document.getElementById("change-id-btn");
+const idFieldWrap = document.getElementById("id-field-wrap");
 const idInput = document.getElementById("user-id");
 const idError = document.getElementById("id-error");
 const photoInput = document.getElementById("photo-input");
@@ -1210,6 +1214,33 @@ function renderResult(type, headline, metaText, ids = [], targetId = "", studioC
   }
 }
 
+const SAVED_ID_KEY = "studiocheck_saved_id";
+
+function applySavedId(id) {
+  if (id && /^\d{2,8}$/.test(id)) {
+    idInput.value = id;
+    savedIdValue.textContent = id;
+    savedIdBar.hidden = false;
+    idFieldWrap.hidden = true;
+  } else {
+    savedIdBar.hidden = true;
+    idFieldWrap.hidden = false;
+  }
+}
+
+try {
+  applySavedId(localStorage.getItem(SAVED_ID_KEY) || "");
+} catch {
+  // Ignore storage access errors in restricted contexts
+}
+
+changeIdBtn.addEventListener("click", () => {
+  savedIdBar.hidden = true;
+  idFieldWrap.hidden = false;
+  idInput.focus();
+  idInput.select();
+});
+
 idInput.addEventListener("blur", () => {
   idTouched = true;
   validateId();
@@ -1268,6 +1299,13 @@ form.addEventListener("submit", async (e) => {
   }
 
   const targetId = idInput.value.trim();
+  try {
+    localStorage.setItem(SAVED_ID_KEY, targetId);
+    applySavedId(targetId);
+  } catch {
+    // Ignore storage errors
+  }
+
   submitBtn.disabled = true;
   submitBtn.querySelector(".btn-text").textContent = "Analyzing photo…";
 

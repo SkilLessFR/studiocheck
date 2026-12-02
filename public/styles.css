@@ -96,6 +96,27 @@ body {
   margin-block-end: 1.25rem;
 }
 
+.saved-id-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.65rem 0.85rem;
+  margin-block-end: 1.25rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.saved-id-text {
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+
+.saved-id-text strong {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
 .field > label {
   font-weight: 600;
   font-size: 0.95rem;
