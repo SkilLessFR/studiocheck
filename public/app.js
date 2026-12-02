@@ -443,7 +443,7 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
 
   for (const halfWords of [board.leftWords, board.rightWords]) {
     const match = halfWords.find((w) => w.id === targetId);
-    if (match) return { box: match, halfWords };
+    if (match) return { box: match, halfWords, fuzzyFrom: null };
   }
 
   // Fallback: 4 narrower strips (30% width) with blue-cast removal & division normalization
@@ -451,6 +451,7 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
   const narrowW = Math.round(board.width * 0.3);
   const step = Math.round((board.width - narrowW) / 3);
   const stripStarts = [0, step, step * 2, board.width - narrowW];
+  const fallbackWords = [];
 
   for (let i = 0; i < stripStarts.length; i += 2) {
     const [wA, wB] = await Promise.all([
@@ -458,8 +459,23 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
       board.scanRegion(board.workers[1], stripStarts[i + 1], narrowW, board.fallbackUpscale, true),
     ]);
     for (const halfWords of [wA, wB]) {
+      fallbackWords.push(halfWords);
       const match = halfWords.find((w) => w.id === targetId);
-      if (match) return { box: match, halfWords };
+      if (match) return { box: match, halfWords, fuzzyFrom: null };
+    }
+  }
+
+  // Last resort for very low-res photos: allow 1-digit OCR confusion (same length, dist === 1)
+  for (const halfWords of [...fallbackWords, board.leftWords, board.rightWords]) {
+    const fuzzy = halfWords.find(
+      (w) => w.id.length === targetId.length && levenshtein(w.id, targetId) === 1
+    );
+    if (fuzzy) {
+      return {
+        box: { ...fuzzy, id: targetId },
+        halfWords,
+        fuzzyFrom: fuzzy.id,
+      };
     }
   }
 
@@ -1248,7 +1264,7 @@ form.addEventListener("submit", async (e) => {
       return;
     }
 
-    const { box, halfWords } = scanHit;
+    const { box, halfWords, fuzzyFrom } = scanHit;
     setStatus("Reading studio & order…");
     const cellLum = measureCellLuminance(ctx, width, height, box);
     const seg = segmentStudioColumn(ctx, width, height, box, cellLum);
@@ -1368,10 +1384,14 @@ form.addEventListener("submit", async (e) => {
       fallback: `You're on (header not detected) ${pos} in order out of ${total} people`,
     };
 
+    const metaMsg = fuzzyFrom
+      ? `Closest OCR match ("${fuzzyFrom}" → ${targetId}) due to low-res/glare — verify the green box on the preview.`
+      : "Processed locally in your browser (blue = studio header, green = your ID).";
+
     renderResult(
       "success",
       headline,
-      "Processed locally in your browser (blue = studio header, green = your ID).",
+      metaMsg,
       finalIds,
       targetId,
       studioCropUrl
