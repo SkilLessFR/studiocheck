@@ -370,7 +370,7 @@ function getOrScanBoard(file, enhance, canvas) {
     const fastUpscale = isLowRes ? 2.0 : width >= 1400 ? 1.05 : 1.35;
     const fallbackUpscale = isLowRes ? 3.0 : 2.1;
 
-    const scanHalf = async (worker, sx, upscale) => {
+    const scanHalf = async (worker, sx, upscale, useSharpen = false) => {
       await worker.setParameters({
         tessedit_char_whitelist: "0123456789",
         tessedit_pageseg_mode: "11",
@@ -394,7 +394,7 @@ function getOrScanBoard(file, enhance, canvas) {
         stripCanvas.height
       );
 
-      if (enhance) {
+      if (useSharpen) {
         sharpenStripForOcr(stripCtx, stripCanvas.width, stripCanvas.height);
       }
 
@@ -444,11 +444,11 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     if (match) return { box: match, halfWords };
   }
 
-  // Fallback high-res pass only if missed in fast pass
+  // Fallback high-res sharpened pass only if missed in fast pass
   setStatus(`Retrying high-res scan (${board.fallbackUpscale}x) for ID ${targetId}…`);
   const [hiLeft, hiRight] = await Promise.all([
-    board.scanHalf(board.workers[0], board.offsets[0], board.fallbackUpscale),
-    board.scanHalf(board.workers[1], board.offsets[1], board.fallbackUpscale),
+    board.scanHalf(board.workers[0], board.offsets[0], board.fallbackUpscale, true),
+    board.scanHalf(board.workers[1], board.offsets[1], board.fallbackUpscale, true),
   ]);
   for (const halfWords of [hiLeft, hiRight]) {
     const match = halfWords.find((w) => w.id === targetId);
