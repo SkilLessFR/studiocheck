@@ -170,6 +170,87 @@ function enhanceImageData(ctx, width, height) {
   ctx.putImageData(imgData, 0, 0);
 }
 
+/**
+ * Estimates the TV screen tilt angle (in degrees, within [-10, +10]) by
+ * maximizing vertical row-projection sharpness on a tiny 280px-wide thumbnail.
+ */
+function detectTiltAngleDeg(srcCanvas) {
+  const thumbW = Math.min(280, srcCanvas.width);
+  const scale = thumbW / srcCanvas.width;
+  const thumbH = Math.max(40, Math.round(srcCanvas.height * scale));
+
+  const tCanvas = document.createElement("canvas");
+  tCanvas.width = thumbW;
+  tCanvas.height = thumbH;
+  const tCtx = tCanvas.getContext("2d", { willReadFrequently: true });
+  tCtx.drawImage(srcCanvas, 0, 0, thumbW, thumbH);
+
+  const data = tCtx.getImageData(0, 0, thumbW, thumbH).data;
+  const lum = new Float32Array(thumbW * thumbH);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    lum[p] = data[i] * 0.3 + data[i + 1] * 0.59 + data[i + 2] * 0.11;
+  }
+
+  // Focus on the central 70% vertically and 80% horizontally to ignore outer wall margins
+  const x0 = Math.floor(thumbW * 0.1);
+  const x1 = Math.ceil(thumbW * 0.9);
+  const y0 = Math.floor(thumbH * 0.15);
+  const y1 = Math.ceil(thumbH * 0.85);
+  const halfW = thumbW / 2;
+
+  const scoreAngle = (deg) => {
+    const slope = Math.tan((deg * Math.PI) / 180);
+    const proj = new Float32Array(thumbH);
+    const counts = new Uint16Array(thumbH);
+
+    for (let y = y0; y < y1; y++) {
+      const row = y * thumbW;
+      for (let x = x0; x < x1; x++) {
+        const yShift = Math.round(y - (x - halfW) * slope);
+        if (yShift >= 0 && yShift < thumbH) {
+          proj[yShift] += lum[row + x];
+          counts[yShift]++;
+        }
+      }
+    }
+
+    let energy = 0;
+    let prev = null;
+    for (let y = y0; y < y1; y++) {
+      if (counts[y] < (x1 - x0) * 0.5) continue;
+      const mean = proj[y] / counts[y];
+      if (prev !== null) {
+        const d = mean - prev;
+        energy += d * d;
+      }
+      prev = mean;
+    }
+    return energy;
+  };
+
+  let bestDeg = 0;
+  let bestScore = -1;
+  for (let deg = -10; deg <= 10; deg += 0.5) {
+    const s = scoreAngle(deg);
+    if (s > bestScore) {
+      bestScore = s;
+      bestDeg = deg;
+    }
+  }
+
+  // Fine pass around coarse winner
+  const coarseBest = bestDeg;
+  for (let deg = coarseBest - 0.6; deg <= coarseBest + 0.6; deg += 0.15) {
+    const s = scoreAngle(deg);
+    if (s > bestScore) {
+      bestScore = s;
+      bestDeg = deg;
+    }
+  }
+
+  return bestDeg;
+}
+
 async function preprocessPhoto(file, enhance) {
   if (
     cachedPreprocess &&
@@ -190,23 +271,44 @@ async function preprocessPhoto(file, enhance) {
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
 
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const rawCanvas = document.createElement("canvas");
+  rawCanvas.width = width;
+  rawCanvas.height = height;
+  const rawCtx = rawCanvas.getContext("2d", { willReadFrequently: true });
 
-  if (enhance && "filter" in ctx) {
+  if (enhance && "filter" in rawCtx) {
     // GPU-accelerated contrast & clarity boost (<20ms)
-    ctx.filter = "contrast(1.15) brightness(1.01)";
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    ctx.filter = "none";
+    rawCtx.filter = "contrast(1.15) brightness(1.01)";
+    rawCtx.drawImage(bitmap, 0, 0, width, height);
+    rawCtx.filter = "none";
   } else {
-    ctx.drawImage(bitmap, 0, 0, width, height);
+    rawCtx.drawImage(bitmap, 0, 0, width, height);
     if (enhance) {
-      enhanceImageData(ctx, width, height);
+      enhanceImageData(rawCtx, width, height);
     }
   }
   bitmap.close();
+
+  // Auto-level tilted photos so studio headers & columns align horizontally
+  let canvas = rawCanvas;
+  let ctx = rawCtx;
+  if (enhance) {
+    const tiltDeg = detectTiltAngleDeg(rawCanvas);
+    if (Math.abs(tiltDeg) >= 0.4) {
+      const levelCanvas = document.createElement("canvas");
+      levelCanvas.width = width;
+      levelCanvas.height = height;
+      const levelCtx = levelCanvas.getContext("2d", { willReadFrequently: true });
+      levelCtx.fillStyle = "#0b1120";
+      levelCtx.fillRect(0, 0, width, height);
+      levelCtx.translate(width / 2, height / 2);
+      levelCtx.rotate((-tiltDeg * Math.PI) / 180);
+      levelCtx.drawImage(rawCanvas, -width / 2, -height / 2);
+      levelCtx.setTransform(1, 0, 0, 1, 0, 0);
+      canvas = levelCanvas;
+      ctx = levelCtx;
+    }
+  }
 
   cachedPreprocess = { file, enhance, canvas, ctx, width, height };
   return { canvas, ctx, width, height };
