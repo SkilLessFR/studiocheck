@@ -2,11 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>StudioCheck — Find Your Studio</title>
   <meta name="theme-color" content="#0b1120">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/styles.css?v=11">
+  <link rel="stylesheet" href="/styles.css?v=12">
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
 </head>
 <body>
@@ -72,7 +74,7 @@
               <span class="dropzone-sub">Checks automatically as soon as you upload</span>
             </label>
           </div>
-          <span id="photo-help" class="hint">Processed locally in your browser — never uploaded.</span>
+          <button type="button" id="paste-btn" class="secondary-btn">Paste Photo</button>
           <span id="photo-error" class="field-error" role="alert" hidden></span>
         </div>
 
@@ -95,6 +97,6 @@
     <section id="result-section" class="result-card" aria-live="polite" hidden></section>
   </main>
 
-  <script type="module" src="/app.js?v=11"></script>
+  <script type="module" src="/app.js?v=12"></script>
 </body>
 </html>
