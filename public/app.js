@@ -691,6 +691,7 @@ const KNOWN_STUDIOS = [
   "A37SP GENERIC BJ",
   "A47 GENERIC BJ",
   "A52 GENERIC BJ",
+  "A67/A68 CASH OUT GENE",
   "A67/A68 CASH OUT GENERIC BJ",
   "A72.1 CO GENERIC BJ",
   "A76",
@@ -778,11 +779,11 @@ function normalizeStudioName(raw) {
  */
 async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
   if (!headerBox) return "UNKNOWN STUDIO";
-  // Stay strictly inside the dark header so adjacent light cells don't invert into black bars
-  const sx = Math.max(0, colBounds.left + 3);
-  const sw = Math.max(10, colBounds.colWidth - 6);
-  const sy = Math.min(canvas.height - 1, headerBox.y0 + 1);
-  const sh = Math.max(6, Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 - 1));
+  // Crop exact headerBox height and inset 2px horizontally from column dividers
+  const sx = Math.max(0, colBounds.left + 2);
+  const sw = Math.max(10, colBounds.colWidth - 4);
+  const sy = Math.max(0, headerBox.y0);
+  const sh = Math.max(6, Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 + 1));
 
   const upscale = 4;
   const pad = 20;
@@ -820,7 +821,7 @@ async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
   acc = 0;
   for (let i = 0; i < 256; i++) {
     acc += hist[i];
-    if (acc >= total * 0.7) {
+    if (acc >= total * 0.85) {
       maxL = i;
       break;
     }
