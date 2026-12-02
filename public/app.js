@@ -372,14 +372,14 @@ function getOrScanBoard(file, enhance, canvas) {
     const fastUpscale = isLowRes ? 2.0 : width >= 1400 ? 1.05 : 1.35;
     const fallbackUpscale = isLowRes ? 3.0 : 2.1;
 
-    const scanHalf = async (worker, sx, upscale, useSharpen = false) => {
+    const scanRegion = async (worker, sx, regWidth, upscale, useNormalize = false) => {
       await worker.setParameters({
         tessedit_char_whitelist: "0123456789",
         tessedit_pageseg_mode: "11",
       });
 
       const stripCanvas = document.createElement("canvas");
-      stripCanvas.width = Math.round(stripWidth * upscale);
+      stripCanvas.width = Math.round(regWidth * upscale);
       stripCanvas.height = Math.round(height * upscale);
       const stripCtx = stripCanvas.getContext("2d", { willReadFrequently: true });
       stripCtx.imageSmoothingEnabled = true;
@@ -388,7 +388,7 @@ function getOrScanBoard(file, enhance, canvas) {
         canvas,
         sx,
         0,
-        stripWidth,
+        regWidth,
         height,
         0,
         0,
@@ -396,7 +396,7 @@ function getOrScanBoard(file, enhance, canvas) {
         stripCanvas.height
       );
 
-      if (useSharpen) {
+      if (useNormalize) {
         normalizeDisplayStripForOcr(stripCtx, stripCanvas.width, stripCanvas.height);
       }
 
@@ -426,11 +426,11 @@ function getOrScanBoard(file, enhance, canvas) {
     };
 
     const [leftWords, rightWords] = await Promise.all([
-      scanHalf(workers[0], offsets[0], fastUpscale),
-      scanHalf(workers[1], offsets[1], fastUpscale),
+      scanRegion(workers[0], offsets[0], stripWidth, fastUpscale, false),
+      scanRegion(workers[1], offsets[1], stripWidth, fastUpscale, false),
     ]);
 
-    return { leftWords, rightWords, scanHalf, workers, offsets, fallbackUpscale };
+    return { leftWords, rightWords, scanRegion, workers, width, fallbackUpscale };
   })();
 
   cachedBoardScan = { file, enhance, promise };
@@ -446,15 +446,21 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     if (match) return { box: match, halfWords };
   }
 
-  // Fallback high-res sharpened pass only if missed in fast pass
-  setStatus(`Retrying high-res scan (${board.fallbackUpscale}x) for ID ${targetId}…`);
-  const [hiLeft, hiRight] = await Promise.all([
-    board.scanHalf(board.workers[0], board.offsets[0], board.fallbackUpscale, true),
-    board.scanHalf(board.workers[1], board.offsets[1], board.fallbackUpscale, true),
-  ]);
-  for (const halfWords of [hiLeft, hiRight]) {
-    const match = halfWords.find((w) => w.id === targetId);
-    if (match) return { box: match, halfWords };
+  // Fallback: 4 narrower strips (30% width) with blue-cast removal & division normalization
+  setStatus(`Retrying focused scan (${board.fallbackUpscale}x) for ID ${targetId}…`);
+  const narrowW = Math.round(board.width * 0.3);
+  const step = Math.round((board.width - narrowW) / 3);
+  const stripStarts = [0, step, step * 2, board.width - narrowW];
+
+  for (let i = 0; i < stripStarts.length; i += 2) {
+    const [wA, wB] = await Promise.all([
+      board.scanRegion(board.workers[0], stripStarts[i], narrowW, board.fallbackUpscale, true),
+      board.scanRegion(board.workers[1], stripStarts[i + 1], narrowW, board.fallbackUpscale, true),
+    ]);
+    for (const halfWords of [wA, wB]) {
+      const match = halfWords.find((w) => w.id === targetId);
+      if (match) return { box: match, halfWords };
+    }
   }
 
   return null;
