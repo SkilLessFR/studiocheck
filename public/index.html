@@ -6,7 +6,7 @@
   <title>StudioCheck — Find Your Studio</title>
   <meta name="theme-color" content="#0b1120">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/styles.css?v=7">
+  <link rel="stylesheet" href="/styles.css?v=8">
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
 </head>
 <body>
@@ -55,7 +55,7 @@
       </div>
 
       <form id="check-form" novalidate>
-        <div class="field">
+        <div id="upload-field-wrap" class="field">
           <label for="photo-input">Attendance screen photo <span aria-hidden="true">*</span></label>
           <div id="dropzone" class="dropzone">
             <input
@@ -96,6 +96,6 @@
     <section id="result-section" class="result-card" aria-live="polite" hidden></section>
   </main>
 
-  <script type="module" src="/app.js?v=7"></script>
+  <script type="module" src="/app.js?v=8"></script>
 </body>
 </html>

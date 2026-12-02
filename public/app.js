@@ -7,6 +7,7 @@ const savedIdValue = document.getElementById("saved-id-value");
 const changeIdBtn = document.getElementById("change-id-btn");
 const idInput = document.getElementById("user-id");
 const idError = document.getElementById("id-error");
+const uploadFieldWrap = document.getElementById("upload-field-wrap");
 const photoInput = document.getElementById("photo-input");
 const photoError = document.getElementById("photo-error");
 const dropzone = document.getElementById("dropzone");
@@ -248,6 +249,7 @@ function handleFileSelection(file) {
   cachedBoardScan = null;
   fileNameEl.textContent = file.name;
   validatePhoto();
+  uploadFieldWrap.hidden = true;
   submitBtn.hidden = false;
   // Auto-run check immediately upon upload when an ID is saved
   runCheck();
@@ -257,6 +259,7 @@ function clearPhoto() {
   selectedFile = null;
   cachedPreprocess = null;
   cachedBoardScan = null;
+  uploadFieldWrap.hidden = false;
   submitBtn.hidden = true;
   photoInput.value = "";
   fileNameEl.textContent = "Choose a photo or drag it here";
@@ -1278,6 +1281,8 @@ function renderResult(type, headline, metaText, ids = [], targetId = "", studioC
     roster.appendChild(list);
     resultSection.appendChild(roster);
   }
+
+  resultSection.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 const SAVED_ID_KEY = "studiocheck_saved_id";
