@@ -319,26 +319,32 @@ async function findTargetIdBox(canvas, targetId, workers) {
 
       const { data } = await worker.recognize(stripCanvas);
       const words = data?.words || [];
+      let matchedBox = null;
+      const halfWords = [];
       for (const w of words) {
         const cleaned = (w.text || "").replace(/\D/g, "");
-        if (cleaned === targetId) {
-          const x0 = sx + w.bbox.x0 / upscale;
-          const y0 = w.bbox.y0 / upscale;
-          const x1 = sx + w.bbox.x1 / upscale;
-          const y1 = w.bbox.y1 / upscale;
-          return {
-            x0,
-            y0,
-            x1,
-            y1,
-            cx: (x0 + x1) / 2,
-            cy: (y0 + y1) / 2,
-            boxW: x1 - x0,
-            boxH: y1 - y0,
-          };
+        if (cleaned.length < 3) continue;
+        const x0 = sx + w.bbox.x0 / upscale;
+        const y0 = w.bbox.y0 / upscale;
+        const x1 = sx + w.bbox.x1 / upscale;
+        const y1 = w.bbox.y1 / upscale;
+        const item = {
+          id: cleaned,
+          x0,
+          y0,
+          x1,
+          y1,
+          cx: (x0 + x1) / 2,
+          cy: (y0 + y1) / 2,
+          boxW: x1 - x0,
+          boxH: y1 - y0,
+        };
+        halfWords.push(item);
+        if (cleaned === targetId && !matchedBox) {
+          matchedBox = item;
         }
       }
-      return null;
+      return matchedBox ? { box: matchedBox, halfWords } : null;
     };
 
     const results = await Promise.all([
@@ -941,8 +947,8 @@ form.addEventListener("submit", async (e) => {
     setStatus("Loading local OCR engine…");
     const workers = await getOcrWorkers();
 
-    const box = await findTargetIdBox(canvas, targetId, workers);
-    if (!box) {
+    const scanHit = await findTargetIdBox(canvas, targetId, workers);
+    if (!scanHit) {
       setStatus("");
       renderResult(
         "warn",
@@ -952,22 +958,54 @@ form.addEventListener("submit", async (e) => {
       return;
     }
 
+    const { box, halfWords } = scanHit;
     setStatus("Reading studio & order…");
     const cellLum = measureCellLuminance(ctx, width, height, box);
     const seg = segmentStudioColumn(ctx, width, height, box, cellLum);
     const colBounds = detectColumnBounds(ctx, width, box, seg.headerBox, cellLum);
 
-    const [studioName, columnItems] = await Promise.all([
-      readStudioHeaderName(canvas, seg.headerBox, colBounds, workers[0]),
-      readStudioColumnIds(
-        canvas,
-        seg.studioTopY,
-        seg.studioBottomY,
-        colBounds,
-        targetId,
-        workers[1]
-      ),
-    ]);
+    // Filter already-recognized IDs from this half to the studio column bounds
+    const colHalfW = Math.max(colBounds.colWidth * 0.48, box.boxW * 0.9);
+    const fromScan = halfWords
+      .filter(
+        (w) =>
+          Math.abs(w.cx - box.cx) <= colHalfW &&
+          w.cy >= seg.studioTopY - 2 &&
+          w.cy <= seg.studioBottomY + 2
+      )
+      .sort((a, b) => a.cy - b.cy);
+
+    // Deduplicate any split fragments on the same row
+    const dedupedScan = [];
+    for (const item of fromScan) {
+      const prev = dedupedScan[dedupedScan.length - 1];
+      if (prev && Math.abs(item.cy - prev.cy) < Math.max(6, box.boxH * 0.8)) {
+        if (item.id === targetId || item.id.length > prev.id.length) {
+          dedupedScan[dedupedScan.length - 1] = item;
+        }
+      } else {
+        dedupedScan.push(item);
+      }
+    }
+
+    const studioName = await readStudioHeaderName(
+      canvas,
+      seg.headerBox,
+      colBounds,
+      workers[0]
+    );
+
+    const columnItems =
+      dedupedScan.length >= 2
+        ? dedupedScan
+        : await readStudioColumnIds(
+            canvas,
+            seg.studioTopY,
+            seg.studioBottomY,
+            colBounds,
+            targetId,
+            workers[1]
+          );
 
     const annotatedCanvas = drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
     await showCanvasPreview(annotatedCanvas);
