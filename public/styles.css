@@ -295,7 +295,19 @@ input[type="text"][aria-invalid="true"] {
   margin: 0;
   font-size: 1.15rem;
   font-weight: 700;
-  line-height: 1.4;
+  line-height: 1.5;
+}
+
+.studio-crop {
+  display: inline-block;
+  vertical-align: middle;
+  height: 1.75em;
+  width: auto;
+  max-width: 220px;
+  object-fit: contain;
+  border-radius: 5px;
+  border: 1px solid rgba(96, 165, 250, 0.7);
+  margin-inline: 0.25rem;
 }
 
 .result-meta {

@@ -821,6 +821,29 @@ function normalizeStudioName(raw) {
 }
 
 /**
+ * Crops the detected studio header directly from the board canvas and upscales 3x
+ * so it can be displayed inline in the result banner without OCR errors.
+ */
+function cropStudioHeaderDataUrl(canvas, headerBox, colBounds) {
+  if (!headerBox) return null;
+  const sx = Math.max(0, colBounds.left);
+  const sw = Math.max(10, Math.min(canvas.width - sx, colBounds.colWidth));
+  const sy = Math.max(0, headerBox.y0 - 1);
+  const sh = Math.max(6, Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 + 3));
+
+  const upscale = 3;
+  const hCanvas = document.createElement("canvas");
+  hCanvas.width = sw * upscale;
+  hCanvas.height = sh * upscale;
+  const hCtx = hCanvas.getContext("2d");
+  hCtx.imageSmoothingEnabled = true;
+  hCtx.imageSmoothingQuality = "high";
+  hCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, hCanvas.width, hCanvas.height);
+
+  return hCanvas.toDataURL("image/png");
+}
+
+/**
  * Crops the studio header, inverts white-on-dark to black-on-white,
  * upscales 3x, and reads the studio name.
  */
@@ -1007,7 +1030,7 @@ function drawMatchOverlay(canvas, box, headerBox, colBounds) {
   return out;
 }
 
-function renderResult(type, headline, metaText, ids = [], targetId = "") {
+function renderResult(type, headline, metaText, ids = [], targetId = "", studioCropUrl = null) {
   resultSection.innerHTML = "";
   resultSection.hidden = false;
 
@@ -1016,7 +1039,21 @@ function renderResult(type, headline, metaText, ids = [], targetId = "") {
 
   const h = document.createElement("p");
   h.className = "result-headline";
-  h.textContent = headline;
+  if (studioCropUrl && typeof headline === "object") {
+    h.append(document.createTextNode("You're on studio "));
+    const img = document.createElement("img");
+    img.className = "studio-crop";
+    img.src = studioCropUrl;
+    img.alt = "Detected studio header";
+    h.append(img);
+    h.append(
+      document.createTextNode(
+        `, there's ${headline.total} amount of people there and you're the ${headline.pos} in order`
+      )
+    );
+  } else {
+    h.textContent = typeof headline === "string" ? headline : headline.fallback;
+  }
   banner.appendChild(h);
 
   if (metaText) {
@@ -1167,12 +1204,7 @@ form.addEventListener("submit", async (e) => {
       }
     }
 
-    const studioName = await readStudioHeaderName(
-      canvas,
-      seg.headerBox,
-      colBounds,
-      workers[0]
-    );
+    const studioCropUrl = cropStudioHeaderDataUrl(canvas, seg.headerBox, colBounds);
 
     const columnItems =
       dedupedScan.length >= 2
@@ -1256,14 +1288,19 @@ form.addEventListener("submit", async (e) => {
     const total = (finalIds.length >= 2 ? finalIds.length : seg.totalPeople) || "?";
     const posNum = exactIdx !== -1 ? exactIdx + 1 : seg.position;
     const pos = posNum ? ordinal(posNum) : "?";
-    const headline = `You're on studio ${studioName}, there's ${total} amount of people there and you're the ${pos} in order`;
+    const headline = {
+      total,
+      pos,
+      fallback: `You're on studio (header not detected), there's ${total} amount of people there and you're the ${pos} in order`,
+    };
 
     renderResult(
       "success",
       headline,
       "Processed locally in your browser (blue = studio header, green = your ID).",
       finalIds,
-      targetId
+      targetId,
+      studioCropUrl
     );
   } catch (err) {
     renderResult(
