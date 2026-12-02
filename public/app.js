@@ -6,6 +6,7 @@ const photoError = document.getElementById("photo-error");
 const dropzone = document.getElementById("dropzone");
 const fileNameEl = document.getElementById("file-name");
 const enhanceToggle = document.getElementById("enhance-toggle");
+const aiOnlyToggle = document.getElementById("ai-only-toggle");
 const previewWrap = document.getElementById("preview-wrap");
 const previewImg = document.getElementById("preview-img");
 const previewMeta = document.getElementById("preview-meta");
@@ -226,7 +227,9 @@ async function updatePreview() {
     const { canvas } = await preprocessPhoto(selectedFile, enhanceToggle.checked);
     await showCanvasPreview(canvas);
     // Start scanning the board in the background while the user types their ID
-    getOrScanBoard(selectedFile, enhanceToggle.checked, canvas).catch(() => {});
+    if (!aiOnlyToggle.checked) {
+      getOrScanBoard(selectedFile, enhanceToggle.checked, canvas).catch(() => {});
+    }
   } catch {
     if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
     previewObjectUrl = URL.createObjectURL(selectedFile);
@@ -1251,7 +1254,7 @@ dropzone.addEventListener("drop", (e) => {
 });
 
 async function checkWithWorkersAI(canvas, targetId) {
-  setStatus("Local OCR missed it — trying Cloudflare Workers AI…");
+  setStatus("Analyzing photo with Cloudflare Workers AI…");
   const blob = await new Promise((resolve) =>
     canvas.toBlob(resolve, "image/jpeg", 0.9)
   );
@@ -1260,8 +1263,10 @@ async function checkWithWorkersAI(canvas, targetId) {
   body.append("photo", blob, "board.jpg");
 
   const res = await fetch("/api/check", { method: "POST", body });
-  if (!res.ok) return null;
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Workers AI error (${res.status})`);
+  }
   return data && data.found ? data : null;
 }
 
@@ -1291,6 +1296,29 @@ form.addEventListener("submit", async (e) => {
       selectedFile,
       enhanceToggle.checked
     );
+
+    if (aiOnlyToggle.checked) {
+      const aiResult = await checkWithWorkersAI(canvas, targetId);
+      if (aiResult) {
+        const total = aiResult.totalPeople ?? aiResult.idsInStudio?.length ?? "?";
+        const pos = aiResult.position ? ordinal(aiResult.position) : "?";
+        const studio = matchKnownStudio((aiResult.studio || "UNKNOWN STUDIO").toUpperCase());
+        renderResult(
+          "success",
+          `You're on ${studio} ${pos} in order out of ${total} people`,
+          "Analyzed via Cloudflare Workers AI.",
+          aiResult.idsInStudio || [],
+          targetId
+        );
+      } else {
+        renderResult(
+          "warn",
+          `ID ${targetId} was not found by Workers AI on this photo.`,
+          "Try unchecking 'Use Cloudflare Workers AI only' to run local OCR, or use a clearer shot."
+        );
+      }
+      return;
+    }
 
     setStatus("Loading local OCR engine…");
     const workers = await getOcrWorkers();

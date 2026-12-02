@@ -182,6 +182,9 @@ input[type="text"][aria-invalid="true"] {
 }
 
 .options-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
   margin-block-end: 1.25rem;
 }
 
