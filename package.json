@@ -4,8 +4,8 @@
   "private": true,
   "description": "Lightweight visual studio attendance checker hosted on Cloudflare Workers",
   "scripts": {
-    "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "dev": "wrangler pages dev public",
+    "deploy": "wrangler pages deploy public --project-name=studiocheck"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
