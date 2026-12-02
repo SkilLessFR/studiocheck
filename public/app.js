@@ -288,55 +288,57 @@ window.addEventListener("load", () => {
 });
 
 /**
- * Fast grayscale + 3x3 unsharp-mask sharpening on an OCR strip canvas.
- * Improves digit recognition on low-res, blurry, or unevenly lit photos
- * without altering the color canvas used for header/cell segmentation.
+ * Removes blue-screen color cast (using R+G luminance) and applies O(1)
+ * Integral-Image Division Normalization to flatten shadows and glare gradients
+ * on photographed displays.
  */
-function sharpenStripForOcr(ctx, width, height) {
+function normalizeDisplayStripForOcr(ctx, width, height) {
   const imgData = ctx.getImageData(0, 0, width, height);
   const src = imgData.data;
   const total = width * height;
-  const gray = new Uint8Array(total);
-  const hist = new Uint32Array(256);
+  const gray = new Float32Array(total);
 
+  // 1. Blue-cast removal: R+G weighting ignores heavy blue display tint
   for (let i = 0, p = 0; i < src.length; i += 4, p++) {
-    const lum = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
-    gray[p] = lum;
-    hist[lum]++;
+    gray[p] = src[i] * 0.45 + src[i + 1] * 0.55;
   }
 
-  let acc = 0;
-  let minL = 0;
-  let maxL = 255;
-  for (let i = 0; i < 256; i++) {
-    acc += hist[i];
-    if (acc >= total * 0.01) {
-      minL = i;
-      break;
+  // 2. Build 2D Integral Image (Summed-Area Table) for O(1) local mean
+  const stride = width + 1;
+  const integral = new Float64Array(stride * (height + 1));
+  for (let y = 1; y <= height; y++) {
+    let rowSum = 0;
+    const srcRow = (y - 1) * width;
+    const dstRow = y * stride;
+    const prevRow = (y - 1) * stride;
+    for (let x = 1; x <= width; x++) {
+      rowSum += gray[srcRow + (x - 1)];
+      integral[dstRow + x] = integral[prevRow + x] + rowSum;
     }
-  }
-  acc = 0;
-  for (let i = 255; i >= 0; i--) {
-    acc += hist[i];
-    if (acc >= total * 0.01) {
-      maxL = i;
-      break;
-    }
-  }
-  const scale = 255 / Math.max(32, maxL - minL);
-  const stretched = new Uint8Array(total);
-  for (let p = 0; p < total; p++) {
-    stretched[p] = Math.min(255, Math.max(0, Math.round((gray[p] - minL) * scale)));
   }
 
-  for (let y = 1; y < height - 1; y++) {
-    const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
-      const p = row + x;
-      const sharp =
-        stretched[p] * 2 -
-        (stretched[p - 1] + stretched[p + 1] + stretched[p - width] + stretched[p + width]) * 0.25;
-      const v = Math.min(255, Math.max(0, Math.round(sharp)));
+  // 3. Division normalization: flatten uneven shadows & glare
+  const radius = Math.max(18, Math.round(width * 0.03));
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height - 1, y + radius);
+    const row0 = y0 * stride;
+    const row1 = (y1 + 1) * stride;
+
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const sum =
+        integral[row1 + (x1 + 1)] -
+        integral[row0 + (x1 + 1)] -
+        integral[row1 + x0] +
+        integral[row0 + x0];
+      const localMean = sum / area;
+
+      const p = y * width + x;
+      const normalized = localMean > 15 ? (gray[p] / localMean) * 215 : gray[p];
+      const v = Math.min(255, Math.max(0, Math.round(normalized)));
       const idx = p * 4;
       src[idx] = v;
       src[idx + 1] = v;
@@ -395,7 +397,7 @@ function getOrScanBoard(file, enhance, canvas) {
       );
 
       if (useSharpen) {
-        sharpenStripForOcr(stripCtx, stripCanvas.width, stripCanvas.height);
+        normalizeDisplayStripForOcr(stripCtx, stripCanvas.width, stripCanvas.height);
       }
 
       const { data } = await worker.recognize(stripCanvas);
