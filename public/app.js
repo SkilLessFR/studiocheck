@@ -778,12 +778,13 @@ function normalizeStudioName(raw) {
  */
 async function readStudioHeaderName(canvas, headerBox, colBounds, worker) {
   if (!headerBox) return "UNKNOWN STUDIO";
-  const sx = Math.max(0, colBounds.left + 1);
-  const sw = Math.max(10, colBounds.colWidth - 2);
-  const sy = Math.max(0, headerBox.y0 - 1);
-  const sh = Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 + 3);
+  // Stay strictly inside the dark header so adjacent light cells don't invert into black bars
+  const sx = Math.max(0, colBounds.left + 3);
+  const sw = Math.max(10, colBounds.colWidth - 6);
+  const sy = Math.min(canvas.height - 1, headerBox.y0 + 1);
+  const sh = Math.max(6, Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 - 1));
 
-  const upscale = 3;
+  const upscale = 4;
   const pad = 20;
   const hCanvas = document.createElement("canvas");
   hCanvas.width = sw * upscale + pad * 2;
