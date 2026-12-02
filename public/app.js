@@ -771,19 +771,30 @@ function matchKnownStudio(candidate) {
   if (!candidate || candidate === "UNKNOWN STUDIO") return candidate;
   if (KNOWN_STUDIOS.includes(candidate)) return candidate;
 
+  const candTokens = candidate.split(/\s+/).filter((t) => t.length >= 3);
   let best = null;
   let bestScore = 0;
   for (const known of KNOWN_STUDIOS) {
     const maxLen = Math.max(candidate.length, known.length);
     const dist = levenshtein(candidate, known);
-    const sim = 1 - dist / maxLen;
+    let sim = 1 - dist / maxLen;
+
+    // Boost when a distinctive studio token (like NCNS, FLUTTER, BETSSON, RWA26) matches
+    const knownTokens = known.split(/[\s/+()-]+/).filter((t) => t.length >= 3);
+    for (const ct of candTokens) {
+      if (knownTokens.includes(ct) && ct !== "GENERIC" && ct !== "DEDICATED") {
+        sim += 0.25;
+        break;
+      }
+    }
+
     if (sim > bestScore) {
       bestScore = sim;
       best = known;
     }
   }
 
-  return best && bestScore >= 0.58 ? best : candidate;
+  return best && bestScore >= 0.55 ? best : candidate;
 }
 
 function normalizeStudioName(raw) {
