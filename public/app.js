@@ -812,7 +812,12 @@ function normalizeStudioName(raw) {
     }
     return token;
   });
-  return matchKnownStudio(parts.join(" "));
+  const resolved = matchKnownStudio(parts.join(" "));
+  // If not a known studio and contains fewer than 2 letters (e.g. glare-garbled "1"), mark unreadable
+  if (!KNOWN_STUDIOS.includes(resolved) && (resolved.match(/[A-Z]/g) || []).length < 2) {
+    return "unreadable (glare)";
+  }
+  return resolved;
 }
 
 /**
@@ -1185,12 +1190,11 @@ form.addEventListener("submit", async (e) => {
     await showCanvasPreview(annotatedCanvas);
 
     // Match targetId by exact string or by closest vertical center (cy) in columnItems
-    const finalIds = columnItems.map((item) => item.id);
-    let exactIdx = finalIds.indexOf(targetId);
-    if (exactIdx === -1 && columnItems.length > 0) {
-      let bestIdx = 0;
+    const rawItems = [...columnItems];
+    if (!rawItems.some((item) => item.id === targetId)) {
+      let bestIdx = -1;
       let bestDist = Infinity;
-      columnItems.forEach((item, idx) => {
+      rawItems.forEach((item, idx) => {
         const d = Math.abs(item.cy - box.cy);
         if (d < bestDist) {
           bestDist = d;
@@ -1198,21 +1202,57 @@ form.addEventListener("submit", async (e) => {
         }
       });
       const estLineH = Math.max(10, box.boxH * 1.4);
-      if (bestDist <= estLineH) {
-        finalIds[bestIdx] = targetId;
-        exactIdx = bestIdx;
+      if (bestIdx !== -1 && bestDist <= estLineH) {
+        rawItems[bestIdx] = { ...rawItems[bestIdx], id: targetId };
       } else {
-        const insertIdx = columnItems.findIndex((item) => item.cy > box.cy);
-        if (insertIdx === -1) {
-          finalIds.push(targetId);
-          exactIdx = finalIds.length - 1;
-        } else {
-          finalIds.splice(insertIdx, 0, targetId);
-          exactIdx = insertIdx;
-        }
+        const insertIdx = rawItems.findIndex((item) => item.cy > box.cy);
+        const entry = { id: targetId, cy: box.cy };
+        if (insertIdx === -1) rawItems.push(entry);
+        else rawItems.splice(insertIdx, 0, entry);
       }
     }
 
+    // Estimate row spacing from consecutive OCR items and fill any glare-obscured gaps
+    let rowH = Math.max(12, box.boxH * 1.95);
+    if (rawItems.length >= 2) {
+      const diffs = [];
+      for (let i = 1; i < rawItems.length; i++) {
+        const d = rawItems[i].cy - rawItems[i - 1].cy;
+        if (d >= box.boxH * 1.1 && d <= box.boxH * 3.5) {
+          diffs.push(d);
+        }
+      }
+      if (diffs.length > 0) {
+        diffs.sort((a, b) => a - b);
+        rowH = diffs[Math.floor(diffs.length / 2)];
+      }
+    }
+
+    const finalIds = [];
+    if (rawItems.length > 0) {
+      // Missing rows above the first OCR item (e.g. obscured by glare)
+      const topGap = rawItems[0].cy - seg.studioTopY;
+      const missingTop = Math.max(0, Math.round((topGap - rowH * 0.5) / rowH));
+      for (let m = 0; m < missingTop; m++) finalIds.push("(unclear)");
+
+      for (let i = 0; i < rawItems.length; i++) {
+        if (i > 0) {
+          const gap = rawItems[i].cy - rawItems[i - 1].cy;
+          const missingMid = Math.max(0, Math.round(gap / rowH) - 1);
+          for (let m = 0; m < missingMid; m++) finalIds.push("(unclear)");
+        }
+        finalIds.push(rawItems[i].id);
+      }
+
+      // Missing rows below the last OCR item
+      const botGap = seg.studioBottomY - rawItems[rawItems.length - 1].cy;
+      const missingBot = Math.max(0, Math.round((botGap - rowH * 0.5) / rowH));
+      for (let m = 0; m < missingBot; m++) finalIds.push("(unclear)");
+    } else {
+      finalIds.push(targetId);
+    }
+
+    const exactIdx = finalIds.indexOf(targetId);
     const total = (finalIds.length >= 2 ? finalIds.length : seg.totalPeople) || "?";
     const posNum = exactIdx !== -1 ? exactIdx + 1 : seg.position;
     const pos = posNum ? ordinal(posNum) : "?";
