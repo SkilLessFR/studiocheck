@@ -824,86 +824,198 @@ function detectColumnBounds(ctx, width, box, headerBox, cellLum) {
   return { left, right, colWidth: right - left + 1 };
 }
 
-function measureHeaderQuad(ctx, width, height, headerBox, colBounds, cellLum) {
+/**
+ * Walks left and right from (box.cx, headerBox) while tracking the header's moving
+ * top/bottom edges so slanted or perspective-warped headers are followed accurately
+ * across the full column width without drifting out of a flat horizontal band.
+ */
+function traceHeaderQuad(ctx, width, height, box, headerBox, cellLum) {
   if (!headerBox) return null;
-  const midY = Math.round((headerBox.y0 + headerBox.y1) / 2);
-  const maxStep = Math.max(12, Math.round((headerBox.y1 - headerBox.y0) * 1.8));
-  const leftX = Math.max(0, Math.min(width - 1, colBounds.left + 4));
-  const rightX = Math.max(leftX + 1, Math.min(width - 1, colBounds.right - 4));
+  const maxHalf = Math.round(width / 10);
+  const startX = Math.max(0, Math.min(width - 1, Math.round(box.cx)));
+  const estH = Math.max(8, headerBox.y1 - headerBox.y0 + 1);
+  const maxDriftY = Math.max(24, Math.round(estH * 2.5));
 
-  const findEdgeAtX = (x) => {
-    const sy0 = Math.max(0, midY - maxStep);
-    const sy1 = Math.min(height - 1, midY + maxStep);
-    const spanH = sy1 - sy0 + 1;
-    const col = ctx.getImageData(x, sy0, 1, spanH).data;
-    const center = midY - sy0;
+  const bandY0 = Math.max(0, headerBox.y0 - maxDriftY);
+  const bandY1 = Math.min(height - 1, headerBox.y1 + maxDriftY);
+  const bandH = bandY1 - bandY0 + 1;
+  const bandX0 = Math.max(0, startX - maxHalf);
+  const bandX1 = Math.min(width - 1, startX + maxHalf);
+  const bandW = bandX1 - bandX0 + 1;
+  const data = ctx.getImageData(bandX0, bandY0, bandW, bandH).data;
 
-    const isHdr = (idx) => {
-      const p = idx * 4;
-      return classifyPixel(col[p], col[p + 1], col[p + 2], cellLum) === "header";
-    };
-
-    let seed = center;
-    if (!isHdr(seed)) {
-      for (let d = 1; d <= maxStep; d++) {
-        if (center - d >= 0 && isHdr(center - d)) {
-          seed = center - d;
-          break;
-        }
-        if (center + d < spanH && isHdr(center + d)) {
-          seed = center + d;
-          break;
-        }
-      }
-    }
-    if (!isHdr(seed)) {
-      return { y0: headerBox.y0, y1: headerBox.y1 };
-    }
-
-    let top = seed;
-    while (top > 0 && isHdr(top - 1)) top--;
-    let bot = seed;
-    while (bot < spanH - 1 && isHdr(bot + 1)) bot++;
-    return { y0: sy0 + top, y1: sy0 + bot };
+  const isHdr = (lx, ly) => {
+    const p = (ly * bandW + lx) * 4;
+    return classifyPixel(data[p], data[p + 1], data[p + 2], cellLum) === "header";
   };
 
-  const L = findEdgeAtX(leftX);
-  const R = findEdgeAtX(rightX);
+  // Measure header [top, bot] at local x around previous [prevTop, prevBot]
+  // Uses outermost header pixels so white text inside the bar doesn't break the span.
+  const probeCol = (lx, prevTop, prevBot) => {
+    const searchTop = Math.max(0, prevTop - 3);
+    const searchBot = Math.min(bandH - 1, prevBot + 3);
+    let first = -1;
+    let last = -1;
+    let hdrCount = 0;
+    for (let ly = searchTop; ly <= searchBot; ly++) {
+      if (isHdr(lx, ly)) {
+        if (first === -1) first = ly;
+        last = ly;
+        hdrCount++;
+      }
+    }
+    const span = last - first + 1;
+    const expectedMin = Math.max(4, Math.floor(estH * 0.4));
+    if (first === -1 || span < expectedMin || hdrCount < Math.max(3, Math.floor(estH * 0.25))) {
+      return null;
+    }
+    // Reject sudden height explosion if column bled vertically into a dark empty region
+    if (span > estH * 1.85) {
+      return null;
+    }
+    return { top: first, bot: last };
+  };
+
+  const centerLX = startX - bandX0;
+  const initTop = headerBox.y0 - bandY0;
+  const initBot = headerBox.y1 - bandY0;
+
+  const samples = [{ x: startX, top: headerBox.y0, bot: headerBox.y1 }];
+
+  // Walk left following the slanted header contour
+  let curTop = initTop;
+  let curBot = initBot;
+  let leftX = startX;
+  let missRun = 0;
+  for (let lx = centerLX - 1; lx >= 0; lx--) {
+    const hit = probeCol(lx, curTop, curBot);
+    if (hit) {
+      curTop = hit.top;
+      curBot = hit.bot;
+      leftX = bandX0 + lx;
+      missRun = 0;
+      samples.push({ x: leftX, top: bandY0 + curTop, bot: bandY0 + curBot });
+    } else {
+      missRun++;
+      if (missRun >= 3) break;
+    }
+  }
+
+  // Walk right following the slanted header contour
+  curTop = initTop;
+  curBot = initBot;
+  let rightX = startX;
+  missRun = 0;
+  for (let lx = centerLX + 1; lx < bandW; lx++) {
+    const hit = probeCol(lx, curTop, curBot);
+    if (hit) {
+      curTop = hit.top;
+      curBot = hit.bot;
+      rightX = bandX0 + lx;
+      missRun = 0;
+      samples.push({ x: rightX, top: bandY0 + curTop, bot: bandY0 + curBot });
+    } else {
+      missRun++;
+      if (missRun >= 3) break;
+    }
+  }
+
+  // Sanity clamp width to column range
+  const minW = Math.round(box.boxW * 2.2);
+  const maxW = Math.round(width / 9.5);
+  if (rightX - leftX < minW) {
+    leftX = Math.max(0, Math.round(startX - minW / 2));
+    rightX = Math.min(width - 1, Math.round(startX + minW / 2));
+  } else if (rightX - leftX > maxW) {
+    leftX = Math.max(0, Math.round(startX - maxW / 2));
+    rightX = Math.min(width - 1, Math.round(startX + maxW / 2));
+  }
+
+  // Fit robust linear top & bottom edges using ordinary least squares on inner 80% of samples
+  samples.sort((a, b) => a.x - b.x);
+  const trim = Math.floor(samples.length * 0.1);
+  const core = samples.length >= 10 ? samples.slice(trim, samples.length - trim) : samples;
+
+  const fitLine = (pts, key) => {
+    if (pts.length < 2) {
+      const y = pts[0] ? pts[0][key] : key === "top" ? headerBox.y0 : headerBox.y1;
+      return () => y;
+    }
+    let sx = 0;
+    let sy = 0;
+    let sxx = 0;
+    let sxy = 0;
+    for (const p of pts) {
+      sx += p.x;
+      sy += p[key];
+      sxx += p.x * p.x;
+      sxy += p.x * p[key];
+    }
+    const n = pts.length;
+    const denom = n * sxx - sx * sx;
+    if (Math.abs(denom) < 1e-6) {
+      const avgY = sy / n;
+      return () => avgY;
+    }
+    const m = (n * sxy - sx * sy) / denom;
+    const b = (sy - m * sx) / n;
+    return (x) => m * x + b;
+  };
+
+  const topAt = fitLine(core, "top");
+  const botAt = fitLine(core, "bot");
+
+  const clampY = (y) => Math.max(0, Math.min(height - 1, Math.round(y)));
   return {
-    left: colBounds.left,
-    right: colBounds.right,
-    yTopL: L.y0,
-    yBotL: L.y1,
-    yTopR: R.y0,
-    yBotR: R.y1,
+    left: leftX,
+    right: rightX,
+    colWidth: rightX - leftX + 1,
+    yTopL: clampY(topAt(leftX)),
+    yBotL: clampY(botAt(leftX)),
+    yTopR: clampY(topAt(rightX)),
+    yBotR: clampY(botAt(rightX)),
   };
 }
 
+/**
+ * Unwarps both tilt and perspective trapezoid taper slice-by-slice into a
+ * perfectly level, rectangular 3x upscaled studio header screenshot.
+ */
 function cropStudioHeaderDataUrl(canvas, headerQuad) {
   if (!headerQuad) return null;
   const { left, right, yTopL, yBotL, yTopR, yBotR } = headerQuad;
   const sw = Math.max(10, right - left + 1);
-  const sh = Math.round((Math.max(6, yBotL - yTopL + 1) + Math.max(6, yBotR - yTopR + 1)) / 2);
+  const hL = Math.max(6, yBotL - yTopL + 1);
+  const hR = Math.max(6, yBotR - yTopR + 1);
+  const sh = Math.round((hL + hR) / 2);
 
   const upscale = 3;
+  const outW = sw * upscale;
+  const outH = sh * upscale;
   const hCanvas = document.createElement("canvas");
-  hCanvas.width = sw * upscale;
-  hCanvas.height = sh * upscale;
+  hCanvas.width = outW;
+  hCanvas.height = outH;
   const hCtx = hCanvas.getContext("2d");
   hCtx.imageSmoothingEnabled = true;
   hCtx.imageSmoothingQuality = "high";
 
-  const midL = (yTopL + yBotL) / 2;
-  const midR = (yTopR + yBotR) / 2;
-  const slope = (midR - midL) / sw;
-  const srcMinY = Math.max(0, Math.floor(Math.min(yTopL, yTopR) - 2));
-  const srcMaxY = Math.min(canvas.height - 1, Math.ceil(Math.max(yBotL, yBotR) + 2));
-  const srcH = Math.max(1, srcMaxY - srcMinY + 1);
-
-  hCtx.save();
-  hCtx.transform(upscale, -slope * upscale, 0, upscale, 0, -(yTopL - srcMinY) * upscale);
-  hCtx.drawImage(canvas, left, srcMinY, sw, srcH, 0, 0, sw, srcH);
-  hCtx.restore();
+  for (let i = 0; i < sw; i++) {
+    const t = sw > 1 ? i / (sw - 1) : 0;
+    const y0 = Math.max(0, yTopL + t * (yTopR - yTopL) - 1);
+    const y1 = Math.min(canvas.height, yBotL + t * (yBotR - yBotL) + 1);
+    const sliceH = Math.max(1, y1 - y0);
+    hCtx.drawImage(
+      canvas,
+      left + i,
+      y0,
+      1.5,
+      sliceH,
+      i * upscale,
+      0,
+      upscale + 0.5,
+      outH
+    );
+  }
 
   const dataUrl = hCanvas.toDataURL("image/png");
   releaseCanvas(hCanvas);
@@ -1197,7 +1309,10 @@ async function runCheck() {
     setStatus("Reading studio & order…");
     const cellLum = measureCellLuminance(ctx, width, height, box);
     const seg = segmentStudioColumn(ctx, width, height, box, cellLum);
-    const colBounds = detectColumnBounds(ctx, width, box, seg.headerBox, cellLum);
+    const headerQuad = traceHeaderQuad(ctx, width, height, box, seg.headerBox, cellLum);
+    const colBounds = headerQuad
+      ? { left: headerQuad.left, right: headerQuad.right, colWidth: headerQuad.colWidth }
+      : detectColumnBounds(ctx, width, box, seg.headerBox, cellLum);
 
     const colHalfW = Math.max(colBounds.colWidth * 0.48, box.boxW * 0.9);
     const fromScan = halfWords
@@ -1221,7 +1336,6 @@ async function runCheck() {
       }
     }
 
-    const headerQuad = measureHeaderQuad(ctx, width, height, seg.headerBox, colBounds, cellLum);
     const studioCropUrl = cropStudioHeaderDataUrl(canvas, headerQuad);
 
     const columnItems =
