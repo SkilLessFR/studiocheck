@@ -372,24 +372,26 @@ function getOrScanBoard(file, enhance, canvas) {
     const fastUpscale = isLowRes ? 2.0 : width >= 1400 ? 1.05 : 1.35;
     const fallbackUpscale = isLowRes ? 3.0 : 2.1;
 
-    const scanRegion = async (worker, sx, regWidth, upscale, useNormalize = false) => {
+    const scanRegion = async (worker, sx, sy, regWidth, regHeight, upscale, useNormalize = false) => {
       await worker.setParameters({
         tessedit_char_whitelist: "0123456789",
         tessedit_pageseg_mode: "11",
       });
 
+      // Clamp tile dimensions to 4096px max per side so 10x upscale never exceeds browser canvas limits
+      const safeScale = Math.min(upscale, 4096 / Math.max(regWidth, regHeight));
       const stripCanvas = document.createElement("canvas");
-      stripCanvas.width = Math.round(regWidth * upscale);
-      stripCanvas.height = Math.round(height * upscale);
+      stripCanvas.width = Math.max(1, Math.round(regWidth * safeScale));
+      stripCanvas.height = Math.max(1, Math.round(regHeight * safeScale));
       const stripCtx = stripCanvas.getContext("2d", { willReadFrequently: true });
       stripCtx.imageSmoothingEnabled = true;
       stripCtx.imageSmoothingQuality = "high";
       stripCtx.drawImage(
         canvas,
         sx,
-        0,
+        sy,
         regWidth,
-        height,
+        regHeight,
         0,
         0,
         stripCanvas.width,
@@ -406,10 +408,10 @@ function getOrScanBoard(file, enhance, canvas) {
       for (const w of words) {
         const cleaned = (w.text || "").replace(/\D/g, "");
         if (cleaned.length < 3) continue;
-        const x0 = sx + w.bbox.x0 / upscale;
-        const y0 = w.bbox.y0 / upscale;
-        const x1 = sx + w.bbox.x1 / upscale;
-        const y1 = w.bbox.y1 / upscale;
+        const x0 = sx + w.bbox.x0 / safeScale;
+        const y0 = sy + w.bbox.y0 / safeScale;
+        const x1 = sx + w.bbox.x1 / safeScale;
+        const y1 = sy + w.bbox.y1 / safeScale;
         items.push({
           id: cleaned,
           x0,
@@ -426,11 +428,11 @@ function getOrScanBoard(file, enhance, canvas) {
     };
 
     const [leftWords, rightWords] = await Promise.all([
-      scanRegion(workers[0], offsets[0], stripWidth, fastUpscale, false),
-      scanRegion(workers[1], offsets[1], stripWidth, fastUpscale, false),
+      scanRegion(workers[0], offsets[0], 0, stripWidth, height, fastUpscale, false),
+      scanRegion(workers[1], offsets[1], 0, stripWidth, height, fastUpscale, false),
     ]);
 
-    return { leftWords, rightWords, scanRegion, workers, width, fallbackUpscale };
+    return { leftWords, rightWords, scanRegion, workers, width, height, fallbackUpscale };
   })();
 
   cachedBoardScan = { file, enhance, promise };
@@ -446,17 +448,17 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     if (match) return { box: match, halfWords, fuzzyFrom: null };
   }
 
-  // Fallback: 4 narrower strips (30% width) with blue-cast removal & division normalization
+  // Fallback 1: 4 vertical strips (30% width) with blue-cast removal & division normalization
   setStatus(`Retrying focused scan (${board.fallbackUpscale}x) for ID ${targetId}…`);
   const narrowW = Math.round(board.width * 0.3);
-  const step = Math.round((board.width - narrowW) / 3);
-  const stripStarts = [0, step, step * 2, board.width - narrowW];
+  const stepX = Math.round((board.width - narrowW) / 3);
+  const stripStarts = [0, stepX, stepX * 2, board.width - narrowW];
   const fallbackWords = [];
 
   for (let i = 0; i < stripStarts.length; i += 2) {
     const [wA, wB] = await Promise.all([
-      board.scanRegion(board.workers[0], stripStarts[i], narrowW, board.fallbackUpscale, true),
-      board.scanRegion(board.workers[1], stripStarts[i + 1], narrowW, board.fallbackUpscale, true),
+      board.scanRegion(board.workers[0], stripStarts[i], 0, narrowW, board.height, board.fallbackUpscale, true),
+      board.scanRegion(board.workers[1], stripStarts[i + 1], 0, narrowW, board.height, board.fallbackUpscale, true),
     ]);
     for (const halfWords of [wA, wB]) {
       fallbackWords.push(halfWords);
@@ -465,7 +467,34 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     }
   }
 
-  // Last resort for very low-res photos: allow 1-digit OCR confusion (same length, dist === 1)
+  // Fallback 2: Deep tile scan up to 10x upscale (4x2 overlapping tiles, safe <4096px per tile)
+  const tileW = Math.round(board.width * 0.3);
+  const tileH = Math.round(board.height * 0.56);
+  const tileXs = [0, stepX, stepX * 2, board.width - tileW];
+  const tileYs = [0, board.height - tileH];
+  const deepTiles = [];
+  for (const ty of tileYs) {
+    for (const tx of tileXs) {
+      deepTiles.push({ tx, ty });
+    }
+  }
+
+  for (let i = 0; i < deepTiles.length; i += 2) {
+    setStatus(`Deep-upscaling tiles (up to 10x, ${i + 2}/${deepTiles.length}) for ID ${targetId}…`);
+    const tA = deepTiles[i];
+    const tB = deepTiles[i + 1];
+    const [wA, wB] = await Promise.all([
+      board.scanRegion(board.workers[0], tA.tx, tA.ty, tileW, tileH, 10, true),
+      board.scanRegion(board.workers[1], tB.tx, tB.ty, tileW, tileH, 10, true),
+    ]);
+    for (const halfWords of [wA, wB]) {
+      fallbackWords.push(halfWords);
+      const match = halfWords.find((w) => w.id === targetId);
+      if (match) return { box: match, halfWords, fuzzyFrom: null };
+    }
+  }
+
+  // Last resort: allow 1-digit OCR confusion (same length, dist === 1)
   for (const halfWords of [...fallbackWords, board.leftWords, board.rightWords]) {
     const fuzzy = halfWords.find(
       (w) => w.id.length === targetId.length && levenshtein(w.id, targetId) === 1
