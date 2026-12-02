@@ -19,6 +19,7 @@ let previewObjectUrl = null;
 let idTouched = false;
 let ocrWorkersPromise = null;
 let cachedPreprocess = null; // { file, enhance, canvas, ctx, width, height }
+let cachedBoardScan = null; // { file, enhance, promise }
 
 function ordinal(n) {
   const num = Number(n);
@@ -224,6 +225,8 @@ async function updatePreview() {
   try {
     const { canvas } = await preprocessPhoto(selectedFile, enhanceToggle.checked);
     await showCanvasPreview(canvas);
+    // Start scanning the board in the background while the user types their ID
+    getOrScanBoard(selectedFile, enhanceToggle.checked, canvas).catch(() => {});
   } catch {
     if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
     previewObjectUrl = URL.createObjectURL(selectedFile);
@@ -236,6 +239,7 @@ async function updatePreview() {
 function handleFileSelection(file) {
   if (!file) return;
   selectedFile = file;
+  cachedBoardScan = null;
   fileNameEl.textContent = file.name;
   validatePhoto();
   updatePreview();
@@ -244,6 +248,7 @@ function handleFileSelection(file) {
 function clearPhoto() {
   selectedFile = null;
   cachedPreprocess = null;
+  cachedBoardScan = null;
   photoInput.value = "";
   fileNameEl.textContent = "Choose a photo or drag it here";
   previewWrap.hidden = true;
@@ -283,17 +288,27 @@ window.addEventListener("load", () => {
 });
 
 /**
- * Scans left and right halves of the board in parallel across 2 workers (1.35x upscale)
- * to locate the exact (cx, cy) of targetId.
+ * Scans both halves of the board in parallel and returns all recognized IDs
+ * with their bounding boxes. Cached per (file, enhance) so background pre-scan
+ * and repeat lookups are instantaneous.
  */
-async function findTargetIdBox(canvas, targetId, workers) {
-  const { width, height } = canvas;
-  const stripWidth = Math.round(width * 0.54);
-  const offsets = [0, width - stripWidth];
+function getOrScanBoard(file, enhance, canvas) {
+  if (
+    cachedBoardScan &&
+    cachedBoardScan.file === file &&
+    cachedBoardScan.enhance === enhance
+  ) {
+    return cachedBoardScan.promise;
+  }
 
-  const runPass = async (upscale, label) => {
-    setStatus(label);
-    const scanHalf = async (worker, sx) => {
+  const promise = (async () => {
+    const workers = await getOcrWorkers();
+    const { width, height } = canvas;
+    const stripWidth = Math.round(width * 0.54);
+    const offsets = [0, width - stripWidth];
+    const fastUpscale = width >= 1400 ? 1.05 : 1.35;
+
+    const scanHalf = async (worker, sx, upscale) => {
       await worker.setParameters({
         tessedit_char_whitelist: "0123456789",
         tessedit_pageseg_mode: "11",
@@ -319,8 +334,7 @@ async function findTargetIdBox(canvas, targetId, workers) {
 
       const { data } = await worker.recognize(stripCanvas);
       const words = data?.words || [];
-      let matchedBox = null;
-      const halfWords = [];
+      const items = [];
       for (const w of words) {
         const cleaned = (w.text || "").replace(/\D/g, "");
         if (cleaned.length < 3) continue;
@@ -328,7 +342,7 @@ async function findTargetIdBox(canvas, targetId, workers) {
         const y0 = w.bbox.y0 / upscale;
         const x1 = sx + w.bbox.x1 / upscale;
         const y1 = w.bbox.y1 / upscale;
-        const item = {
+        items.push({
           id: cleaned,
           x0,
           y0,
@@ -338,27 +352,44 @@ async function findTargetIdBox(canvas, targetId, workers) {
           cy: (y0 + y1) / 2,
           boxW: x1 - x0,
           boxH: y1 - y0,
-        };
-        halfWords.push(item);
-        if (cleaned === targetId && !matchedBox) {
-          matchedBox = item;
-        }
+        });
       }
-      return matchedBox ? { box: matchedBox, halfWords } : null;
+      return items;
     };
 
-    const results = await Promise.all([
-      scanHalf(workers[0], offsets[0]),
-      scanHalf(workers[1], offsets[1]),
+    const [leftWords, rightWords] = await Promise.all([
+      scanHalf(workers[0], offsets[0], fastUpscale),
+      scanHalf(workers[1], offsets[1], fastUpscale),
     ]);
-    return results[0] || results[1] || null;
-  };
 
-  // Fast pass first; if missed on lower-res photos, automatically retry at 2.1x
-  const fastHit = await runPass(1.35, `Scanning board in parallel for ID ${targetId}…`);
-  if (fastHit) return fastHit;
+    return { leftWords, rightWords, scanHalf, workers, offsets };
+  })();
 
-  return runPass(2.1, `Retrying high-res scan for ID ${targetId}…`);
+  cachedBoardScan = { file, enhance, promise };
+  return promise;
+}
+
+async function findTargetIdBox(file, enhance, canvas, targetId) {
+  setStatus(`Scanning board for ID ${targetId}…`);
+  const board = await getOrScanBoard(file, enhance, canvas);
+
+  for (const halfWords of [board.leftWords, board.rightWords]) {
+    const match = halfWords.find((w) => w.id === targetId);
+    if (match) return { box: match, halfWords };
+  }
+
+  // Fallback high-res 2.1x pass only if missed in fast pass
+  setStatus(`Retrying high-res scan for ID ${targetId}…`);
+  const [hiLeft, hiRight] = await Promise.all([
+    board.scanHalf(board.workers[0], board.offsets[0], 2.1),
+    board.scanHalf(board.workers[1], board.offsets[1], 2.1),
+  ]);
+  for (const halfWords of [hiLeft, hiRight]) {
+    const match = halfWords.find((w) => w.id === targetId);
+    if (match) return { box: match, halfWords };
+  }
+
+  return null;
 }
 
 /**
@@ -1074,7 +1105,12 @@ form.addEventListener("submit", async (e) => {
     setStatus("Loading local OCR engine…");
     const workers = await getOcrWorkers();
 
-    const scanHit = await findTargetIdBox(canvas, targetId, workers);
+    const scanHit = await findTargetIdBox(
+      selectedFile,
+      enhanceToggle.checked,
+      canvas,
+      targetId
+    );
     if (!scanHit) {
       setStatus("");
       renderResult(
