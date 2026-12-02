@@ -635,6 +635,9 @@ function normalizeStudioName(raw) {
   // Fix common OCR digit/letter confusions in studio codes like A85 (ABS), A55 (ASS), S30 (S3O)
   const digitMap = { B: "8", S: "5", O: "0", I: "1", Z: "2" };
   const parts = cleaned.split(" ").map((token, idx) => {
+    if (idx <= 1 && /^([ASR])(\d{2})1(\d{2})$/.test(token)) {
+      return token.replace(/^([ASR])(\d{2})1(\d{2})$/, "$1$2/$3");
+    }
     if (idx <= 1 && /^[AS][0-9BSOIZ]{1,3}$/.test(token) && token !== "AS" && token !== "SO") {
       return token[0] + token.slice(1).replace(/[BSOIZ]/g, (ch) => digitMap[ch] || ch);
     }
