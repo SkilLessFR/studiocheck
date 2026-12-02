@@ -289,65 +289,70 @@ window.addEventListener("load", () => {
 async function findTargetIdBox(canvas, targetId, workers) {
   const { width, height } = canvas;
   const stripWidth = Math.round(width * 0.54);
-  const upscale = 1.35;
   const offsets = [0, width - stripWidth];
 
-  setStatus(`Scanning board in parallel for ID ${targetId}…`);
+  const runPass = async (upscale, label) => {
+    setStatus(label);
+    const scanHalf = async (worker, sx) => {
+      await worker.setParameters({
+        tessedit_char_whitelist: "0123456789",
+        tessedit_pageseg_mode: "11",
+      });
 
-  const scanHalf = async (worker, sx) => {
-    await worker.setParameters({
-      tessedit_char_whitelist: "0123456789",
-      tessedit_pageseg_mode: "11",
-    });
+      const stripCanvas = document.createElement("canvas");
+      stripCanvas.width = Math.round(stripWidth * upscale);
+      stripCanvas.height = Math.round(height * upscale);
+      const stripCtx = stripCanvas.getContext("2d");
+      stripCtx.imageSmoothingEnabled = true;
+      stripCtx.imageSmoothingQuality = "high";
+      stripCtx.drawImage(
+        canvas,
+        sx,
+        0,
+        stripWidth,
+        height,
+        0,
+        0,
+        stripCanvas.width,
+        stripCanvas.height
+      );
 
-    const stripCanvas = document.createElement("canvas");
-    stripCanvas.width = Math.round(stripWidth * upscale);
-    stripCanvas.height = Math.round(height * upscale);
-    const stripCtx = stripCanvas.getContext("2d");
-    stripCtx.imageSmoothingEnabled = true;
-    stripCtx.imageSmoothingQuality = "high";
-    stripCtx.drawImage(
-      canvas,
-      sx,
-      0,
-      stripWidth,
-      height,
-      0,
-      0,
-      stripCanvas.width,
-      stripCanvas.height
-    );
-
-    const { data } = await worker.recognize(stripCanvas);
-    const words = data?.words || [];
-    for (const w of words) {
-      const cleaned = (w.text || "").replace(/\D/g, "");
-      if (cleaned === targetId) {
-        const x0 = sx + w.bbox.x0 / upscale;
-        const y0 = w.bbox.y0 / upscale;
-        const x1 = sx + w.bbox.x1 / upscale;
-        const y1 = w.bbox.y1 / upscale;
-        return {
-          x0,
-          y0,
-          x1,
-          y1,
-          cx: (x0 + x1) / 2,
-          cy: (y0 + y1) / 2,
-          boxW: x1 - x0,
-          boxH: y1 - y0,
-        };
+      const { data } = await worker.recognize(stripCanvas);
+      const words = data?.words || [];
+      for (const w of words) {
+        const cleaned = (w.text || "").replace(/\D/g, "");
+        if (cleaned === targetId) {
+          const x0 = sx + w.bbox.x0 / upscale;
+          const y0 = w.bbox.y0 / upscale;
+          const x1 = sx + w.bbox.x1 / upscale;
+          const y1 = w.bbox.y1 / upscale;
+          return {
+            x0,
+            y0,
+            x1,
+            y1,
+            cx: (x0 + x1) / 2,
+            cy: (y0 + y1) / 2,
+            boxW: x1 - x0,
+            boxH: y1 - y0,
+          };
+        }
       }
-    }
-    return null;
+      return null;
+    };
+
+    const results = await Promise.all([
+      scanHalf(workers[0], offsets[0]),
+      scanHalf(workers[1], offsets[1]),
+    ]);
+    return results[0] || results[1] || null;
   };
 
-  const results = await Promise.all([
-    scanHalf(workers[0], offsets[0]),
-    scanHalf(workers[1], offsets[1]),
-  ]);
+  // Fast pass first; if missed on lower-res photos, automatically retry at 2.1x
+  const fastHit = await runPass(1.35, `Scanning board in parallel for ID ${targetId}…`);
+  if (fastHit) return fastHit;
 
-  return results[0] || results[1] || null;
+  return runPass(2.1, `Retrying high-res scan for ID ${targetId}…`);
 }
 
 /**
