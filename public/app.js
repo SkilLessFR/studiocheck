@@ -317,8 +317,8 @@ function normalizeDisplayStripForOcr(ctx, width, height) {
     }
   }
 
-  // 3. Division normalization: flatten uneven shadows & glare
-  const radius = Math.max(18, Math.round(width * 0.03));
+  // 3. Division normalization: use a cell-sized radius (~0.8% of width) so dark headers don't pull down localMean
+  const radius = Math.max(8, Math.round(width * 0.008));
   for (let y = 0; y < height; y++) {
     const y0 = Math.max(0, y - radius);
     const y1 = Math.min(height - 1, y + radius);
