@@ -1040,7 +1040,7 @@ function renderResult(type, headline, metaText, ids = [], targetId = "", studioC
   const h = document.createElement("p");
   h.className = "result-headline";
   if (studioCropUrl && typeof headline === "object") {
-    h.append(document.createTextNode("You're on studio "));
+    h.append(document.createTextNode("You're on "));
     const img = document.createElement("img");
     img.className = "studio-crop";
     img.src = studioCropUrl;
@@ -1048,7 +1048,7 @@ function renderResult(type, headline, metaText, ids = [], targetId = "", studioC
     h.append(img);
     h.append(
       document.createTextNode(
-        `, there's ${headline.total} amount of people there and you're the ${headline.pos} in order`
+        ` ${headline.pos} in order out of ${headline.total} people`
       )
     );
   } else {
@@ -1291,7 +1291,7 @@ form.addEventListener("submit", async (e) => {
     const headline = {
       total,
       pos,
-      fallback: `You're on studio (header not detected), there's ${total} amount of people there and you're the ${pos} in order`,
+      fallback: `You're on (header not detected) ${pos} in order out of ${total} people`,
     };
 
     renderResult(
