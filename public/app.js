@@ -267,13 +267,13 @@ function getOcrWorkers() {
       throw new Error("OCR engine failed to load. Check your internet connection and reload.");
     }
     const opts = {
-      langPath: "https://tessdata.projectnaptha.com/4.0.0_fast",
+      langPath: "https://tessdata.projectnaptha.com/4.0.0",
       logger: () => {},
     };
-    return Promise.all([
-      window.Tesseract.createWorker("eng", 1, opts),
-      window.Tesseract.createWorker("eng", 1, opts),
-    ]);
+    const count = Math.min(4, Math.max(2, navigator.hardwareConcurrency || 2));
+    return Promise.all(
+      Array.from({ length: count }, () => window.Tesseract.createWorker("eng", 1, opts))
+    );
   })();
   return ocrWorkersPromise;
 }
@@ -448,26 +448,29 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     if (match) return { box: match, halfWords, fuzzyFrom: null };
   }
 
-  // Fallback 1: 4 vertical strips (30% width) with blue-cast removal & division normalization
+  // Fallback 1: 4 vertical strips (30% width) scanned in parallel across available workers
   setStatus(`Retrying focused scan (${board.fallbackUpscale}x) for ID ${targetId}…`);
   const narrowW = Math.round(board.width * 0.3);
   const stepX = Math.round((board.width - narrowW) / 3);
   const stripStarts = [0, stepX, stepX * 2, board.width - narrowW];
   const fallbackWords = [];
+  const nWorkers = board.workers.length;
 
-  for (let i = 0; i < stripStarts.length; i += 2) {
-    const [wA, wB] = await Promise.all([
-      board.scanRegion(board.workers[0], stripStarts[i], 0, narrowW, board.height, board.fallbackUpscale, true),
-      board.scanRegion(board.workers[1], stripStarts[i + 1], 0, narrowW, board.height, board.fallbackUpscale, true),
-    ]);
-    for (const halfWords of [wA, wB]) {
+  for (let i = 0; i < stripStarts.length; i += nWorkers) {
+    const batch = stripStarts.slice(i, i + nWorkers);
+    const batchResults = await Promise.all(
+      batch.map((sx, idx) =>
+        board.scanRegion(board.workers[idx], sx, 0, narrowW, board.height, board.fallbackUpscale, false)
+      )
+    );
+    for (const halfWords of batchResults) {
       fallbackWords.push(halfWords);
       const match = halfWords.find((w) => w.id === targetId);
       if (match) return { box: match, halfWords, fuzzyFrom: null };
     }
   }
 
-  // Fallback 2: Deep tile scan up to 10x upscale (4x2 overlapping tiles, safe <4096px per tile)
+  // Fallback 2: Deep tile scan up to 10x upscale (4x2 overlapping tiles, clean grayscale)
   const tileW = Math.round(board.width * 0.3);
   const tileH = Math.round(board.height * 0.56);
   const tileXs = [0, stepX, stepX * 2, board.width - tileW];
@@ -479,15 +482,15 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     }
   }
 
-  for (let i = 0; i < deepTiles.length; i += 2) {
-    setStatus(`Deep-upscaling tiles (up to 10x, ${i + 2}/${deepTiles.length}) for ID ${targetId}…`);
-    const tA = deepTiles[i];
-    const tB = deepTiles[i + 1];
-    const [wA, wB] = await Promise.all([
-      board.scanRegion(board.workers[0], tA.tx, tA.ty, tileW, tileH, 10, true),
-      board.scanRegion(board.workers[1], tB.tx, tB.ty, tileW, tileH, 10, true),
-    ]);
-    for (const halfWords of [wA, wB]) {
+  for (let i = 0; i < deepTiles.length; i += nWorkers) {
+    const batch = deepTiles.slice(i, i + nWorkers);
+    setStatus(`Deep-upscaling tiles (up to 10x, ${Math.min(i + nWorkers, deepTiles.length)}/${deepTiles.length}) for ID ${targetId}…`);
+    const batchResults = await Promise.all(
+      batch.map((t, idx) =>
+        board.scanRegion(board.workers[idx], t.tx, t.ty, tileW, tileH, 10, false)
+      )
+    );
+    for (const halfWords of batchResults) {
       fallbackWords.push(halfWords);
       const match = halfWords.find((w) => w.id === targetId);
       if (match) return { box: match, halfWords, fuzzyFrom: null };
