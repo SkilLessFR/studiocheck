@@ -1056,24 +1056,98 @@ function normalizeStudioName(raw) {
 }
 
 /**
- * Crops the detected studio header directly from the board canvas and upscales 3x
- * so it can be displayed inline in the result banner without OCR errors.
+ * Measures the actual top/bottom y-coordinates at the left and right sides of the
+ * detected studio header tile so angled/warped headers are wrapped and leveled accurately.
  */
-function cropStudioHeaderDataUrl(canvas, headerBox, colBounds) {
+function measureHeaderQuad(ctx, width, height, headerBox, colBounds, cellLum) {
   if (!headerBox) return null;
-  const sx = Math.max(0, colBounds.left);
-  const sw = Math.max(10, Math.min(canvas.width - sx, colBounds.colWidth));
-  const sy = Math.max(0, headerBox.y0 - 1);
-  const sh = Math.max(6, Math.min(canvas.height - sy, headerBox.y1 - headerBox.y0 + 3));
+  const midY = Math.round((headerBox.y0 + headerBox.y1) / 2);
+  const maxStep = Math.max(12, Math.round((headerBox.y1 - headerBox.y0) * 1.8));
+  const leftX = Math.max(0, Math.min(width - 1, colBounds.left + 4));
+  const rightX = Math.max(leftX + 1, Math.min(width - 1, colBounds.right - 4));
+
+  const findEdgeAtX = (x) => {
+    const sy0 = Math.max(0, midY - maxStep);
+    const sy1 = Math.min(height - 1, midY + maxStep);
+    const spanH = sy1 - sy0 + 1;
+    const col = ctx.getImageData(x, sy0, 1, spanH).data;
+    const center = midY - sy0;
+
+    // Locate the header band near midY (allow +/- 4px shift from perspective tilt)
+    let seed = center;
+    const isHdr = (idx) => {
+      const p = idx * 4;
+      return classifyPixel(col[p], col[p + 1], col[p + 2], cellLum) === "header";
+    };
+    if (!isHdr(seed)) {
+      for (let d = 1; d <= maxStep; d++) {
+        if (center - d >= 0 && isHdr(center - d)) {
+          seed = center - d;
+          break;
+        }
+        if (center + d < spanH && isHdr(center + d)) {
+          seed = center + d;
+          break;
+        }
+      }
+    }
+    if (!isHdr(seed)) {
+      return { y0: headerBox.y0, y1: headerBox.y1 };
+    }
+
+    let top = seed;
+    while (top > 0 && isHdr(top - 1)) top--;
+    let bot = seed;
+    while (bot < spanH - 1 && isHdr(bot + 1)) bot++;
+    return { y0: sy0 + top, y1: sy0 + bot };
+  };
+
+  const L = findEdgeAtX(leftX);
+  const R = findEdgeAtX(rightX);
+  return {
+    left: colBounds.left,
+    right: colBounds.right,
+    yTopL: L.y0,
+    yBotL: L.y1,
+    yTopR: R.y0,
+    yBotR: R.y1,
+  };
+}
+
+/**
+ * Crops the detected studio header directly from the board canvas, unshears any
+ * tilt/warp using its left/right edges, and upscales 3x for crisp inline display.
+ */
+function cropStudioHeaderDataUrl(canvas, headerQuad) {
+  if (!headerQuad) return null;
+  const { left, right, yTopL, yBotL, yTopR, yBotR } = headerQuad;
+  const sw = Math.max(10, right - left + 1);
+  const hL = Math.max(6, yBotL - yTopL + 1);
+  const hR = Math.max(6, yBotR - yTopR + 1);
+  const sh = Math.round((hL + hR) / 2);
 
   const upscale = 3;
+  const outW = sw * upscale;
+  const outH = sh * upscale;
   const hCanvas = document.createElement("canvas");
-  hCanvas.width = sw * upscale;
-  hCanvas.height = sh * upscale;
+  hCanvas.width = outW;
+  hCanvas.height = outH;
   const hCtx = hCanvas.getContext("2d");
   hCtx.imageSmoothingEnabled = true;
   hCtx.imageSmoothingQuality = "high";
-  hCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, hCanvas.width, hCanvas.height);
+
+  // Map (left, yTopL) -> (0, 0) and (right, yTopR) -> (outW, 0) via affine shear
+  const midL = (yTopL + yBotL) / 2;
+  const midR = (yTopR + yBotR) / 2;
+  const slope = (midR - midL) / sw;
+  const srcMinY = Math.max(0, Math.floor(Math.min(yTopL, yTopR) - 2));
+  const srcMaxY = Math.min(canvas.height - 1, Math.ceil(Math.max(yBotL, yBotR) + 2));
+  const srcH = Math.max(1, srcMaxY - srcMinY + 1);
+
+  hCtx.save();
+  hCtx.transform(upscale, -slope * upscale, 0, upscale, 0, -(yTopL - srcMinY) * upscale);
+  hCtx.drawImage(canvas, left, srcMinY, sw, srcH, 0, 0, sw, srcH);
+  hCtx.restore();
 
   return hCanvas.toDataURL("image/png");
 }
@@ -1241,22 +1315,23 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
   return items;
 }
 
-function drawMatchOverlay(canvas, box, headerBox, colBounds) {
+function drawMatchOverlay(canvas, box, headerQuad) {
   const out = document.createElement("canvas");
   out.width = canvas.width;
   out.height = canvas.height;
   const ctx = out.getContext("2d");
   ctx.drawImage(canvas, 0, 0);
 
-  if (headerBox) {
+  if (headerQuad) {
     ctx.strokeStyle = "#3b82f6";
     ctx.lineWidth = 4;
-    ctx.strokeRect(
-      colBounds.left,
-      headerBox.y0,
-      colBounds.colWidth,
-      headerBox.y1 - headerBox.y0
-    );
+    ctx.beginPath();
+    ctx.moveTo(headerQuad.left, headerQuad.yTopL);
+    ctx.lineTo(headerQuad.right, headerQuad.yTopR);
+    ctx.lineTo(headerQuad.right, headerQuad.yBotR);
+    ctx.lineTo(headerQuad.left, headerQuad.yBotL);
+    ctx.closePath();
+    ctx.stroke();
   }
 
   ctx.strokeStyle = "#10b981";
@@ -1485,7 +1560,8 @@ async function runCheck() {
       }
     }
 
-    const studioCropUrl = cropStudioHeaderDataUrl(canvas, seg.headerBox, colBounds);
+    const headerQuad = measureHeaderQuad(ctx, width, height, seg.headerBox, colBounds, cellLum);
+    const studioCropUrl = cropStudioHeaderDataUrl(canvas, headerQuad);
 
     const columnItems =
       dedupedScan.length >= 2
@@ -1499,7 +1575,7 @@ async function runCheck() {
             workers[1]
           );
 
-    const annotatedCanvas = drawMatchOverlay(canvas, box, seg.headerBox, colBounds);
+    const annotatedCanvas = drawMatchOverlay(canvas, box, headerQuad);
     await showCanvasPreview(annotatedCanvas);
 
     // Match targetId by exact string or by closest vertical center (cy) in columnItems
