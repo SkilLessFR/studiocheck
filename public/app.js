@@ -273,19 +273,23 @@ function getOcrWorkers() {
       langPath: "https://tessdata.projectnaptha.com/4.0.0_fast",
       logger: () => {},
     };
+    const initConfig = {
+      load_system_dawg: "0",
+      load_freq_dawg: "0",
+    };
     // Cap at 2 workers on mobile (iOS Safari crashes with 4 WASM workers due to RAM limits)
     const maxWorkers = IS_MOBILE ? 2 : 3;
     const count = Math.min(maxWorkers, Math.max(1, navigator.hardwareConcurrency || 2));
     const workers = await Promise.all(
-      Array.from({ length: count }, () => window.Tesseract.createWorker("eng", 1, opts))
+      Array.from({ length: count }, () =>
+        window.Tesseract.createWorker("eng", 1, opts, initConfig)
+      )
     );
     await Promise.all(
       workers.map((w) =>
         w.setParameters({
           tessedit_char_whitelist: "0123456789",
           tessedit_pageseg_mode: "11",
-          load_system_dawg: "0",
-          load_freq_dawg: "0",
         })
       )
     );
@@ -306,13 +310,34 @@ window.addEventListener("load", () => {
   }, 200);
 });
 
-async function scanRegion(canvas, worker, sx, sy, regWidth, regHeight, upscale) {
-  const maxTileSide = IS_MOBILE ? 1800 : 2400;
+function detectBlueCast(ctx, width, height) {
+  const x0 = Math.floor(width * 0.2);
+  const y0 = Math.floor(height * 0.2);
+  const sw = Math.max(1, Math.floor(width * 0.6));
+  const sh = Math.max(1, Math.floor(height * 0.6));
+  const data = ctx.getImageData(x0, y0, sw, sh).data;
+  let rSum = 0;
+  let bSum = 0;
+  let n = 0;
+  for (let y = 0; y < sh; y += 8) {
+    const row = y * sw * 4;
+    for (let x = 0; x < sw; x += 8) {
+      const idx = row + x * 4;
+      rSum += data[idx];
+      bSum += data[idx + 2];
+      n++;
+    }
+  }
+  return n > 0 && bSum / n - rSum / n > 20;
+}
+
+async function scanRegion(canvas, worker, sx, sy, regWidth, regHeight, upscale, blueFilter = false) {
+  const maxTileSide = IS_MOBILE ? 1800 : 2200;
   const safeScale = Math.min(upscale, maxTileSide / Math.max(regWidth, regHeight));
   const stripCanvas = document.createElement("canvas");
   stripCanvas.width = Math.max(1, Math.round(regWidth * safeScale));
   stripCanvas.height = Math.max(1, Math.round(regHeight * safeScale));
-  const stripCtx = stripCanvas.getContext("2d");
+  const stripCtx = stripCanvas.getContext("2d", { willReadFrequently: blueFilter });
   stripCtx.imageSmoothingEnabled = true;
   stripCtx.imageSmoothingQuality = "high";
   stripCtx.drawImage(
@@ -326,6 +351,46 @@ async function scanRegion(canvas, worker, sx, sy, regWidth, regHeight, upscale) 
     stripCanvas.width,
     stripCanvas.height
   );
+
+  if (blueFilter) {
+    // Drop heavy blue-channel cast and contrast-stretch to pure grayscale
+    const imgData = stripCtx.getImageData(0, 0, stripCanvas.width, stripCanvas.height);
+    const d = imgData.data;
+    const total = stripCanvas.width * stripCanvas.height;
+    const gray = new Uint8Array(total);
+    const hist = new Uint32Array(256);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      const lum = Math.round(d[i] * 0.45 + d[i + 1] * 0.55);
+      gray[p] = lum;
+      hist[lum]++;
+    }
+    let acc = 0;
+    let minL = 0;
+    let maxL = 255;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc >= total * 0.02) {
+        minL = i;
+        break;
+      }
+    }
+    acc = 0;
+    for (let i = 255; i >= 0; i--) {
+      acc += hist[i];
+      if (acc >= total * 0.02) {
+        maxL = i;
+        break;
+      }
+    }
+    const sc = 255 / Math.max(30, maxL - minL);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      const v = Math.min(255, Math.max(0, Math.round((gray[p] - minL) * sc)));
+      d[i] = v;
+      d[i + 1] = v;
+      d[i + 2] = v;
+    }
+    stripCtx.putImageData(imgData, 0, 0);
+  }
 
   try {
     const { data } = await worker.recognize(stripCanvas);
@@ -436,17 +501,28 @@ async function findTargetIdBox(file, canvas, targetId) {
     };
   }
 
-  // Pass 2 (Focused): higher upscale across 4 narrow strips
-  setStatus(`Retrying focused scan (${fallbackUpscale}x) for ID ${targetId}…`);
-  const narrowW = Math.round(width * 0.3);
-  const narrowStep = Math.round((width - narrowW) / 3);
-  const stripStarts = [0, narrowStep, narrowStep * 2, width - narrowW];
+  // Pass 2 (Focused): 3x2 overlapping tiles (true ~2.8x inside 1800px cap) + auto blue-cast filter
+  const useBlue = detectBlueCast(canvas.getContext("2d"), width, height);
+  const fTileW = Math.round(width * 0.38);
+  const fTileH = Math.round(height * 0.56);
+  const fStepX = Math.round((width - fTileW) / 2);
+  const fXs = [0, fStepX, width - fTileW];
+  const fYs = [0, height - fTileH];
+  const focusedTiles = [];
+  for (const ty of fYs) {
+    for (const tx of fXs) {
+      focusedTiles.push({ tx, ty });
+    }
+  }
 
-  for (let i = 0; i < stripStarts.length; i += nWorkers) {
+  for (let i = 0; i < focusedTiles.length; i += nWorkers) {
     await workersBusyPromise.catch(() => {});
-    const batch = stripStarts.slice(i, i + nWorkers);
-    const tasks = batch.map((sx, idx) =>
-      scanRegion(canvas, workers[idx], sx, 0, narrowW, height, fallbackUpscale)
+    const batch = focusedTiles.slice(i, i + nWorkers);
+    setStatus(
+      `Focused scan (${Math.min(i + nWorkers, focusedTiles.length)}/${focusedTiles.length}) for ID ${targetId}…`
+    );
+    const tasks = batch.map((t, idx) =>
+      scanRegion(canvas, workers[idx], t.tx, t.ty, fTileW, fTileH, 2.8, useBlue)
     );
     workersBusyPromise = Promise.all(tasks).catch(() => []);
     const hit = await raceBatchForTarget(tasks, targetId);
@@ -459,9 +535,10 @@ async function findTargetIdBox(file, canvas, targetId) {
     }
   }
 
-  // Pass 3 (Deep): high-zoom tiles (capped safely per tile to avoid mobile OOM)
+  // Pass 3 (Deep): 4x2 overlapping tiles without blue-filter (rescues bright yellow cells on blue screens)
   const tileW = Math.round(width * 0.3);
   const tileH = Math.round(height * 0.56);
+  const narrowStep = Math.round((width - tileW) / 3);
   const tileXs = [0, narrowStep, narrowStep * 2, width - tileW];
   const tileYs = [0, height - tileH];
   const deepTiles = [];
@@ -478,7 +555,7 @@ async function findTargetIdBox(file, canvas, targetId) {
       `Deep-scanning tiles (${Math.min(i + nWorkers, deepTiles.length)}/${deepTiles.length}) for ID ${targetId}…`
     );
     const tasks = batch.map((t, idx) =>
-      scanRegion(canvas, workers[idx], t.tx, t.ty, tileW, tileH, 6)
+      scanRegion(canvas, workers[idx], t.tx, t.ty, tileW, tileH, 4, false)
     );
     workersBusyPromise = Promise.all(tasks).catch(() => []);
     const hit = await raceBatchForTarget(tasks, targetId);
@@ -1203,7 +1280,7 @@ async function runCheck() {
     const finalIds = [];
     if (rawItems.length > 0) {
       const topGap = rawItems[0].cy - seg.studioTopY;
-      const missingTop = Math.max(0, Math.round((topGap - rowH * 0.5) / rowH));
+      const missingTop = Math.max(0, Math.round((topGap - rowH * 0.7) / rowH));
       for (let m = 0; m < missingTop; m++) finalIds.push("(unclear)");
 
       for (let i = 0; i < rawItems.length; i++) {
