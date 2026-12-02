@@ -610,20 +610,6 @@ async function findTargetIdBox(file, enhance, canvas, targetId) {
     }
   }
 
-  // Last resort: allow 1-digit OCR confusion (same length, dist === 1)
-  for (const halfWords of [...fallbackWords, board.leftWords, board.rightWords]) {
-    const fuzzy = halfWords.find(
-      (w) => w.id.length === targetId.length && levenshtein(w.id, targetId) === 1
-    );
-    if (fuzzy) {
-      return {
-        box: { ...fuzzy, id: targetId },
-        halfWords,
-        fuzzyFrom: fuzzy.id,
-      };
-    }
-  }
-
   return null;
 }
 
