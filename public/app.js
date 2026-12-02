@@ -1,8 +1,10 @@
+const setupCard = document.getElementById("setup-card");
+const setupForm = document.getElementById("setup-form");
+const checkerCard = document.getElementById("checker-card");
 const form = document.getElementById("check-form");
 const savedIdBar = document.getElementById("saved-id-bar");
 const savedIdValue = document.getElementById("saved-id-value");
 const changeIdBtn = document.getElementById("change-id-btn");
-const idFieldWrap = document.getElementById("id-field-wrap");
 const idInput = document.getElementById("user-id");
 const idError = document.getElementById("id-error");
 const photoInput = document.getElementById("photo-input");
@@ -247,16 +249,20 @@ function handleFileSelection(file) {
   cachedBoardScan = null;
   fileNameEl.textContent = file.name;
   validatePhoto();
-  updatePreview();
+  submitBtn.hidden = false;
+  // Auto-run check immediately upon upload when an ID is saved
+  runCheck();
 }
 
 function clearPhoto() {
   selectedFile = null;
   cachedPreprocess = null;
   cachedBoardScan = null;
+  submitBtn.hidden = true;
   photoInput.value = "";
   fileNameEl.textContent = "Choose a photo or drag it here";
   previewWrap.hidden = true;
+  resultSection.hidden = true;
   if (previewObjectUrl) {
     URL.revokeObjectURL(previewObjectUrl);
     previewObjectUrl = null;
@@ -1215,30 +1221,54 @@ function renderResult(type, headline, metaText, ids = [], targetId = "", studioC
 }
 
 const SAVED_ID_KEY = "studiocheck_saved_id";
+let savedId = "";
 
-function applySavedId(id) {
-  if (id && /^\d{2,8}$/.test(id)) {
-    idInput.value = id;
-    savedIdValue.textContent = id;
-    savedIdBar.hidden = false;
-    idFieldWrap.hidden = true;
-  } else {
-    savedIdBar.hidden = true;
-    idFieldWrap.hidden = false;
-  }
+function showSetupMode(prefill = "") {
+  setupCard.hidden = false;
+  checkerCard.hidden = true;
+  resultSection.hidden = true;
+  if (prefill) idInput.value = prefill;
+  idInput.focus();
+  idInput.select();
+}
+
+function showCheckerMode(id) {
+  savedId = id;
+  idInput.value = id;
+  savedIdValue.textContent = id;
+  setupCard.hidden = true;
+  checkerCard.hidden = false;
 }
 
 try {
-  applySavedId(localStorage.getItem(SAVED_ID_KEY) || "");
+  const stored = localStorage.getItem(SAVED_ID_KEY) || "";
+  if (/^\d{2,8}$/.test(stored)) {
+    showCheckerMode(stored);
+  } else {
+    showSetupMode();
+  }
 } catch {
-  // Ignore storage access errors in restricted contexts
+  showSetupMode();
 }
 
 changeIdBtn.addEventListener("click", () => {
-  savedIdBar.hidden = true;
-  idFieldWrap.hidden = false;
-  idInput.focus();
-  idInput.select();
+  showSetupMode(savedId);
+});
+
+setupForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  idTouched = true;
+  if (!validateId()) {
+    idInput.focus();
+    return;
+  }
+  const id = idInput.value.trim();
+  try {
+    localStorage.setItem(SAVED_ID_KEY, id);
+  } catch {
+    // Ignore storage errors
+  }
+  showCheckerMode(id);
 });
 
 idInput.addEventListener("blur", () => {
@@ -1282,30 +1312,17 @@ dropzone.addEventListener("drop", (e) => {
   if (file) handleFileSelection(file);
 });
 
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  idTouched = true;
-
-  const isIdOk = validateId();
-  const isPhotoOk = validatePhoto();
-
-  if (!isIdOk) {
-    idInput.focus();
+async function runCheck() {
+  if (!savedId || !/^\d{2,8}$/.test(savedId)) {
+    showSetupMode();
     return;
   }
-  if (!isPhotoOk) {
+  if (!validatePhoto()) {
     photoInput.focus();
     return;
   }
 
-  const targetId = idInput.value.trim();
-  try {
-    localStorage.setItem(SAVED_ID_KEY, targetId);
-    applySavedId(targetId);
-  } catch {
-    // Ignore storage errors
-  }
-
+  const targetId = savedId;
   submitBtn.disabled = true;
   submitBtn.querySelector(".btn-text").textContent = "Analyzing photo…";
 
@@ -1315,6 +1332,7 @@ form.addEventListener("submit", async (e) => {
       selectedFile,
       enhanceToggle.checked
     );
+    await showCanvasPreview(canvas);
 
     setStatus("Loading local OCR engine…");
     const workers = await getOcrWorkers();
@@ -1476,6 +1494,11 @@ form.addEventListener("submit", async (e) => {
   } finally {
     setStatus("");
     submitBtn.disabled = false;
-    submitBtn.querySelector(".btn-text").textContent = "Check Studio";
+    submitBtn.querySelector(".btn-text").textContent = "Re-check Photo";
   }
+}
+
+form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  runCheck();
 });
