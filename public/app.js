@@ -28,7 +28,18 @@ let idTouched = false;
 let ocrWorkersPromise = null;
 let cachedPreprocess = null; // { file, canvas, ctx, width, height }
 let cachedScanAll = null; // { file, allStripsPromise }
+let workersBusyPromise = Promise.resolve();
 let activeScanId = 0;
+
+const IS_MOBILE =
+  /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "") ||
+  (navigator.maxTouchPoints > 1 && window.innerWidth <= 1024);
+
+function releaseCanvas(c) {
+  if (!c) return;
+  c.width = 0;
+  c.height = 0;
+}
 
 function ordinal(n) {
   const num = Number(n);
@@ -173,7 +184,7 @@ async function preprocessPhoto(file) {
   }
 
   const bitmap = await createImageBitmap(file);
-  const maxDim = 1600;
+  const maxDim = IS_MOBILE ? 1400 : 1600;
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));
@@ -197,15 +208,18 @@ async function preprocessPhoto(file) {
   return cachedPreprocess;
 }
 
-function showCanvasPreview(canvas) {
+function showCanvasPreview(canvas, releaseAfter = false) {
+  const w = canvas.width;
+  const h = canvas.height;
   canvas.toBlob(
     (blob) => {
+      if (releaseAfter) releaseCanvas(canvas);
       if (!blob) return;
       if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
       previewObjectUrl = URL.createObjectURL(blob);
       previewImg.src = previewObjectUrl;
       const kb = Math.round(blob.size / 1024);
-      previewMeta.textContent = `(${canvas.width}×${canvas.height}, ${kb} KB)`;
+      previewMeta.textContent = `(${w}×${h}, ${kb} KB)`;
       previewWrap.hidden = false;
     },
     "image/jpeg",
@@ -228,6 +242,7 @@ function handleFileSelection(file) {
 function clearPhoto() {
   activeScanId++;
   selectedFile = null;
+  if (cachedPreprocess?.canvas) releaseCanvas(cachedPreprocess.canvas);
   cachedPreprocess = null;
   cachedScanAll = null;
   uploadFieldWrap.hidden = false;
@@ -258,7 +273,9 @@ function getOcrWorkers() {
       langPath: "https://tessdata.projectnaptha.com/4.0.0_fast",
       logger: () => {},
     };
-    const count = Math.min(4, Math.max(2, navigator.hardwareConcurrency || 2));
+    // Cap at 2 workers on mobile (iOS Safari crashes with 4 WASM workers due to RAM limits)
+    const maxWorkers = IS_MOBILE ? 2 : 3;
+    const count = Math.min(maxWorkers, Math.max(1, navigator.hardwareConcurrency || 2));
     const workers = await Promise.all(
       Array.from({ length: count }, () => window.Tesseract.createWorker("eng", 1, opts))
     );
@@ -290,7 +307,8 @@ window.addEventListener("load", () => {
 });
 
 async function scanRegion(canvas, worker, sx, sy, regWidth, regHeight, upscale) {
-  const safeScale = Math.min(upscale, 4096 / Math.max(regWidth, regHeight));
+  const maxTileSide = IS_MOBILE ? 1800 : 2400;
+  const safeScale = Math.min(upscale, maxTileSide / Math.max(regWidth, regHeight));
   const stripCanvas = document.createElement("canvas");
   stripCanvas.width = Math.max(1, Math.round(regWidth * safeScale));
   stripCanvas.height = Math.max(1, Math.round(regHeight * safeScale));
@@ -309,29 +327,34 @@ async function scanRegion(canvas, worker, sx, sy, regWidth, regHeight, upscale) 
     stripCanvas.height
   );
 
-  const { data } = await worker.recognize(stripCanvas);
-  const words = data?.words || [];
-  const items = [];
-  for (const w of words) {
-    const cleaned = (w.text || "").replace(/\D/g, "");
-    if (cleaned.length < 3) continue;
-    const x0 = sx + w.bbox.x0 / safeScale;
-    const y0 = sy + w.bbox.y0 / safeScale;
-    const x1 = sx + w.bbox.x1 / safeScale;
-    const y1 = sy + w.bbox.y1 / safeScale;
-    items.push({
-      id: cleaned,
-      x0,
-      y0,
-      x1,
-      y1,
-      cx: (x0 + x1) / 2,
-      cy: (y0 + y1) / 2,
-      boxW: x1 - x0,
-      boxH: y1 - y0,
-    });
+  try {
+    const { data } = await worker.recognize(stripCanvas);
+    const words = data?.words || [];
+    const items = [];
+    for (const w of words) {
+      const cleaned = (w.text || "").replace(/\D/g, "");
+      if (cleaned.length < 3) continue;
+      const x0 = sx + w.bbox.x0 / safeScale;
+      const y0 = sy + w.bbox.y0 / safeScale;
+      const x1 = sx + w.bbox.x1 / safeScale;
+      const y1 = sy + w.bbox.y1 / safeScale;
+      items.push({
+        id: cleaned,
+        x0,
+        y0,
+        x1,
+        y1,
+        cx: (x0 + x1) / 2,
+        cy: (y0 + y1) / 2,
+        boxW: x1 - x0,
+        boxH: y1 - y0,
+      });
+    }
+    return items;
+  } finally {
+    // Free canvas backing store immediately to prevent iOS Safari WebKit OOM crashes
+    releaseCanvas(stripCanvas);
   }
-  return items;
 }
 
 /**
@@ -372,12 +395,15 @@ function raceBatchForTarget(tasks, targetId) {
 }
 
 async function findTargetIdBox(file, canvas, targetId) {
+  // Wait for any previous early-exit background workers to finish before reusing them
+  await workersBusyPromise.catch(() => {});
+
   const workers = await getOcrWorkers();
   const nWorkers = workers.length;
   const { width, height } = canvas;
   const isLowRes = width < 1150 || height < 750;
   const fastUpscale = isLowRes ? 2.0 : width >= 1400 ? 1.1 : 1.35;
-  const fallbackUpscale = isLowRes ? 3.0 : 2.1;
+  const fallbackUpscale = isLowRes ? 2.8 : 2.1;
 
   // Check cached strips first (instant repeat checks on the same photo)
   if (cachedScanAll && cachedScanAll.file === file) {
@@ -388,9 +414,9 @@ async function findTargetIdBox(file, canvas, targetId) {
     }
   }
 
-  // Pass 1 (Fast): split across ALL available workers (up to 4 strips) & return on first match
+  // Pass 1 (Fast): split across available workers & return on first match
   setStatus(`Scanning board for ID ${targetId}…`);
-  const stripW = Math.round(width * (nWorkers >= 4 ? 0.3 : 0.54));
+  const stripW = Math.round(width * (nWorkers >= 3 ? 0.38 : 0.54));
   const stepX = nWorkers > 1 ? Math.round((width - stripW) / (nWorkers - 1)) : 0;
   const fastTasks = workers.map((worker, idx) => {
     const sx = idx === nWorkers - 1 ? width - stripW : idx * stepX;
@@ -398,6 +424,7 @@ async function findTargetIdBox(file, canvas, targetId) {
   });
 
   const allFastPromise = Promise.all(fastTasks).catch(() => []);
+  workersBusyPromise = allFastPromise;
   cachedScanAll = { file, allStripsPromise: allFastPromise };
 
   const fastRace = await raceBatchForTarget(fastTasks, targetId);
@@ -416,10 +443,12 @@ async function findTargetIdBox(file, canvas, targetId) {
   const stripStarts = [0, narrowStep, narrowStep * 2, width - narrowW];
 
   for (let i = 0; i < stripStarts.length; i += nWorkers) {
+    await workersBusyPromise.catch(() => {});
     const batch = stripStarts.slice(i, i + nWorkers);
     const tasks = batch.map((sx, idx) =>
       scanRegion(canvas, workers[idx], sx, 0, narrowW, height, fallbackUpscale)
     );
+    workersBusyPromise = Promise.all(tasks).catch(() => []);
     const hit = await raceBatchForTarget(tasks, targetId);
     if (hit.match) {
       return {
@@ -430,7 +459,7 @@ async function findTargetIdBox(file, canvas, targetId) {
     }
   }
 
-  // Pass 3 (Deep): up to 10x upscale across 8 overlapping tiles
+  // Pass 3 (Deep): high-zoom tiles (capped safely per tile to avoid mobile OOM)
   const tileW = Math.round(width * 0.3);
   const tileH = Math.round(height * 0.56);
   const tileXs = [0, narrowStep, narrowStep * 2, width - tileW];
@@ -443,13 +472,15 @@ async function findTargetIdBox(file, canvas, targetId) {
   }
 
   for (let i = 0; i < deepTiles.length; i += nWorkers) {
+    await workersBusyPromise.catch(() => {});
     const batch = deepTiles.slice(i, i + nWorkers);
     setStatus(
-      `Deep-upscaling tiles (up to 10x, ${Math.min(i + nWorkers, deepTiles.length)}/${deepTiles.length}) for ID ${targetId}…`
+      `Deep-scanning tiles (${Math.min(i + nWorkers, deepTiles.length)}/${deepTiles.length}) for ID ${targetId}…`
     );
     const tasks = batch.map((t, idx) =>
-      scanRegion(canvas, workers[idx], t.tx, t.ty, tileW, tileH, 10)
+      scanRegion(canvas, workers[idx], t.tx, t.ty, tileW, tileH, 6)
     );
+    workersBusyPromise = Promise.all(tasks).catch(() => []);
     const hit = await raceBatchForTarget(tasks, targetId);
     if (hit.match) {
       return {
@@ -797,7 +828,9 @@ function cropStudioHeaderDataUrl(canvas, headerQuad) {
   hCtx.drawImage(canvas, left, srcMinY, sw, srcH, 0, 0, sw, srcH);
   hCtx.restore();
 
-  return hCanvas.toDataURL("image/png");
+  const dataUrl = hCanvas.toDataURL("image/png");
+  releaseCanvas(hCanvas);
+  return dataUrl;
 }
 
 async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds, worker) {
@@ -828,32 +861,37 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
   }
   cCtx.putImageData(cImg, pad, pad);
 
-  await worker.setParameters({ tessedit_pageseg_mode: "6" });
-  let { data } = await worker.recognize(cCanvas);
-  let items = [];
-  for (const line of data?.lines || []) {
-    const digits = (line.text || "").replace(/\D/g, "");
-    if (digits.length >= 3) {
-      const cy = sy + ((line.bbox.y0 + line.bbox.y1) / 2 - pad) / upscale;
-      items.push({ id: digits, cy });
-    }
-  }
-
-  await worker.setParameters({ tessedit_pageseg_mode: "11" });
-  if (items.length <= 1) {
-    ({ data } = await worker.recognize(cCanvas));
-    items = [];
-    for (const w of data?.words || []) {
-      const digits = (w.text || "").replace(/\D/g, "");
+  try {
+    await worker.setParameters({ tessedit_pageseg_mode: "6" });
+    let { data } = await worker.recognize(cCanvas);
+    let items = [];
+    for (const line of data?.lines || []) {
+      const digits = (line.text || "").replace(/\D/g, "");
       if (digits.length >= 3) {
-        const cy = sy + ((w.bbox.y0 + w.bbox.y1) / 2 - pad) / upscale;
+        const cy = sy + ((line.bbox.y0 + line.bbox.y1) / 2 - pad) / upscale;
         items.push({ id: digits, cy });
       }
     }
-    items.sort((a, b) => a.cy - b.cy);
-  }
 
-  return items;
+    await worker.setParameters({ tessedit_pageseg_mode: "11" });
+    if (items.length <= 1) {
+      ({ data } = await worker.recognize(cCanvas));
+      items = [];
+      for (const w of data?.words || []) {
+        const digits = (w.text || "").replace(/\D/g, "");
+        if (digits.length >= 3) {
+          const cy = sy + ((w.bbox.y0 + w.bbox.y1) / 2 - pad) / upscale;
+          items.push({ id: digits, cy });
+        }
+      }
+      items.sort((a, b) => a.cy - b.cy);
+    }
+
+    return items;
+  } finally {
+    await worker.setParameters({ tessedit_pageseg_mode: "11" }).catch(() => {});
+    releaseCanvas(cCanvas);
+  }
 }
 
 function drawMatchOverlay(canvas, box, headerQuad) {
@@ -1123,7 +1161,7 @@ async function runCheck() {
     if (scanId !== activeScanId) return;
 
     const annotatedCanvas = drawMatchOverlay(canvas, box, headerQuad);
-    showCanvasPreview(annotatedCanvas);
+    showCanvasPreview(annotatedCanvas, true);
 
     const rawItems = [...columnItems];
     if (!rawItems.some((item) => item.id === targetId)) {

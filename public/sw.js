@@ -1,6 +1,6 @@
-const CACHE_NAME = "studiocheck-v15";
+const CACHE_NAME = "studiocheck-v16";
 const CDN_CACHE_NAME = "studiocheck-ocr-cdn-v1";
-const APP_SHELL = ["/", "/index.html", "/styles.css?v=15", "/app.js?v=15", "/manifest.webmanifest"];
+const APP_SHELL = ["/", "/index.html", "/styles.css?v=16", "/app.js?v=16", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
