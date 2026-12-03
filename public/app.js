@@ -41,6 +41,26 @@ function releaseCanvas(c) {
   c.height = 0;
 }
 
+// The OCR canvas is deliberately capped (see preprocessPhoto) for speed and iOS memory.
+// Everything the user *sees* (preview, annotated image, studio crop) is built from a
+// separate full-resolution copy. iOS Safari's hard canvas limit is ~16.7M pixels.
+const MAX_DISPLAY_PIXELS = 16000000;
+
+function releasePreprocess(pp) {
+  if (!pp) return;
+  releaseCanvas(pp.canvas);
+  if (pp.source && pp.source !== pp.canvas) {
+    if (typeof pp.source.close === "function") pp.source.close();
+    else releaseCanvas(pp.source);
+  }
+}
+
+function formatBytes(bytes) {
+  return bytes >= 1024 * 1024
+    ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    : `${Math.round(bytes / 1024)} KB`;
+}
+
 function ordinal(n) {
   const num = Number(n);
   if (!Number.isFinite(num) || num <= 0) return String(n);
@@ -184,6 +204,9 @@ async function preprocessPhoto(file) {
   }
 
   const bitmap = await createImageBitmap(file);
+  const srcW = bitmap.width;
+  const srcH = bitmap.height;
+  // OCR working size only. The displayed image uses the full-resolution copy below.
   const maxDim = IS_MOBILE ? 1400 : 1600;
   const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
@@ -202,28 +225,68 @@ async function preprocessPhoto(file) {
     ctx.drawImage(bitmap, 0, 0, width, height);
     enhanceImageData(ctx, width, height);
   }
-  bitmap.close();
 
-  cachedPreprocess = { file, canvas, ctx, width, height };
+  // Full-resolution, unfiltered copy for preview / annotated image / studio crop.
+  let source = bitmap;
+  let sourceW = srcW;
+  let sourceH = srcH;
+  if (srcW * srcH > MAX_DISPLAY_PIXELS) {
+    const s = Math.sqrt(MAX_DISPLAY_PIXELS / (srcW * srcH));
+    sourceW = Math.max(1, Math.round(srcW * s));
+    sourceH = Math.max(1, Math.round(srcH * s));
+    const big = document.createElement("canvas");
+    big.width = sourceW;
+    big.height = sourceH;
+    const bctx = big.getContext("2d");
+    bctx.imageSmoothingQuality = "high";
+    bctx.drawImage(bitmap, 0, 0, sourceW, sourceH);
+    bitmap.close();
+    source = big;
+  }
+
+  cachedPreprocess = {
+    file,
+    canvas,
+    ctx,
+    width,
+    height,
+    source,
+    sourceW,
+    sourceH,
+    k: sourceW / width, // full-res pixels per OCR pixel
+    origW: srcW,
+    origH: srcH,
+  };
   return cachedPreprocess;
 }
 
-function showCanvasPreview(canvas, releaseAfter = false) {
+function setPreview(url, metaText) {
+  if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+  previewObjectUrl = url;
+  previewImg.src = url;
+  previewMeta.textContent = metaText;
+  previewWrap.hidden = false;
+}
+
+// Shows the untouched original file (no re-encoding, no downscaling).
+function showOriginalPreview(pp) {
+  setPreview(
+    URL.createObjectURL(pp.file),
+    `(${pp.origW}×${pp.origH}, ${formatBytes(pp.file.size)})`
+  );
+}
+
+function showCanvasPreview(canvas, releaseAfter = false, quality = 0.95) {
   const w = canvas.width;
   const h = canvas.height;
   canvas.toBlob(
     (blob) => {
       if (releaseAfter) releaseCanvas(canvas);
       if (!blob) return;
-      if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-      previewObjectUrl = URL.createObjectURL(blob);
-      previewImg.src = previewObjectUrl;
-      const kb = Math.round(blob.size / 1024);
-      previewMeta.textContent = `(${w}×${h}, ${kb} KB)`;
-      previewWrap.hidden = false;
+      setPreview(URL.createObjectURL(blob), `(${w}×${h}, ${formatBytes(blob.size)})`);
     },
     "image/jpeg",
-    0.88
+    quality
   );
 }
 
@@ -242,7 +305,7 @@ function handleFileSelection(file) {
 function clearPhoto() {
   activeScanId++;
   selectedFile = null;
-  if (cachedPreprocess?.canvas) releaseCanvas(cachedPreprocess.canvas);
+  releasePreprocess(cachedPreprocess);
   cachedPreprocess = null;
   cachedScanAll = null;
   uploadFieldWrap.hidden = false;
@@ -981,17 +1044,19 @@ function traceHeaderQuad(ctx, width, height, box, headerBox, cellLum) {
  * Unwarps both tilt and perspective trapezoid taper slice-by-slice into a
  * perfectly level, rectangular 3x upscaled studio header screenshot.
  */
-function cropStudioHeaderDataUrl(canvas, headerQuad) {
+function cropStudioHeaderDataUrl(pp, headerQuad) {
   if (!headerQuad) return null;
+  const { source, height: ocrH, k } = pp;
   const { left, right, yTopL, yBotL, yTopR, yBotR } = headerQuad;
   const sw = Math.max(10, right - left + 1);
   const hL = Math.max(6, yBotL - yTopL + 1);
   const hR = Math.max(6, yBotR - yTopR + 1);
   const sh = Math.round((hL + hR) / 2);
 
-  const upscale = 3;
-  const outW = sw * upscale;
-  const outH = sh * upscale;
+  // Sample from the full-resolution image; output at native resolution (min 3x of OCR size).
+  const upscale = Math.min(Math.max(3, k), 2400 / sw);
+  const outW = Math.max(1, Math.round(sw * upscale));
+  const outH = Math.max(1, Math.round(sh * upscale));
   const hCanvas = document.createElement("canvas");
   hCanvas.width = outW;
   hCanvas.height = outH;
@@ -1002,14 +1067,14 @@ function cropStudioHeaderDataUrl(canvas, headerQuad) {
   for (let i = 0; i < sw; i++) {
     const t = sw > 1 ? i / (sw - 1) : 0;
     const y0 = Math.max(0, yTopL + t * (yTopR - yTopL) - 1);
-    const y1 = Math.min(canvas.height, yBotL + t * (yBotR - yBotL) + 1);
+    const y1 = Math.min(ocrH, yBotL + t * (yBotR - yBotL) + 1);
     const sliceH = Math.max(1, y1 - y0);
     hCtx.drawImage(
-      canvas,
-      left + i,
-      y0,
-      1.5,
-      sliceH,
+      source,
+      (left + i) * k,
+      y0 * k,
+      1.5 * k,
+      sliceH * k,
       i * upscale,
       0,
       upscale + 0.5,
@@ -1083,28 +1148,35 @@ async function readStudioColumnIds(canvas, studioTopY, studioBottomY, colBounds,
   }
 }
 
-function drawMatchOverlay(canvas, box, headerQuad) {
+function drawMatchOverlay(pp, box, headerQuad) {
+  const { source, sourceW, sourceH, k } = pp;
   const out = document.createElement("canvas");
-  out.width = canvas.width;
-  out.height = canvas.height;
+  out.width = sourceW;
+  out.height = sourceH;
   const ctx = out.getContext("2d");
-  ctx.drawImage(canvas, 0, 0);
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(source, 0, 0, sourceW, sourceH);
 
+  // Detection coordinates are in OCR-canvas pixels; scale them to the full-res image.
+  ctx.lineWidth = Math.max(3, 4 * k);
   if (headerQuad) {
     ctx.strokeStyle = "#3b82f6";
-    ctx.lineWidth = 4;
     ctx.beginPath();
-    ctx.moveTo(headerQuad.left, headerQuad.yTopL);
-    ctx.lineTo(headerQuad.right, headerQuad.yTopR);
-    ctx.lineTo(headerQuad.right, headerQuad.yBotR);
-    ctx.lineTo(headerQuad.left, headerQuad.yBotL);
+    ctx.moveTo(headerQuad.left * k, headerQuad.yTopL * k);
+    ctx.lineTo(headerQuad.right * k, headerQuad.yTopR * k);
+    ctx.lineTo(headerQuad.right * k, headerQuad.yBotR * k);
+    ctx.lineTo(headerQuad.left * k, headerQuad.yBotL * k);
     ctx.closePath();
     ctx.stroke();
   }
 
   ctx.strokeStyle = "#10b981";
-  ctx.lineWidth = 4;
-  ctx.strokeRect(box.x0 - 6, box.y0 - 4, box.boxW + 12, box.boxH + 8);
+  ctx.strokeRect(
+    (box.x0 - 6) * k,
+    (box.y0 - 4) * k,
+    (box.boxW + 12) * k,
+    (box.boxH + 8) * k
+  );
   return out;
 }
 
@@ -1268,6 +1340,30 @@ document.addEventListener("paste", (e) => {
   }
 });
 
+// Tap the preview to open it full-screen at native quality (pinch to zoom)
+const lightbox = document.createElement("div");
+lightbox.className = "lightbox";
+lightbox.hidden = true;
+const lightboxImg = document.createElement("img");
+lightboxImg.alt = "Full-size preview";
+lightbox.appendChild(lightboxImg);
+document.body.appendChild(lightbox);
+
+function closeLightbox() {
+  lightbox.hidden = true;
+  lightboxImg.removeAttribute("src");
+}
+
+previewImg.addEventListener("click", () => {
+  if (!previewImg.getAttribute("src")) return;
+  lightboxImg.src = previewImg.src;
+  lightbox.hidden = false;
+});
+lightbox.addEventListener("click", closeLightbox);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !lightbox.hidden) closeLightbox();
+});
+
 async function runCheck() {
   if (!savedId || !/^\d{2,8}$/.test(savedId)) {
     showSetupMode();
@@ -1285,11 +1381,12 @@ async function runCheck() {
 
   try {
     setStatus("Preparing photo…");
-    const { canvas, ctx, width, height } = await preprocessPhoto(selectedFile);
+    const pp = await preprocessPhoto(selectedFile);
+    const { canvas, ctx, width, height } = pp;
     if (scanId !== activeScanId) return;
 
-    // Show preview asynchronously without blocking OCR start
-    showCanvasPreview(canvas);
+    // Show the original, full-quality file right away (no re-encoding)
+    showOriginalPreview(pp);
 
     setStatus("Loading local OCR engine…");
     const scanHit = await findTargetIdBox(selectedFile, canvas, targetId);
@@ -1336,7 +1433,7 @@ async function runCheck() {
       }
     }
 
-    const studioCropUrl = cropStudioHeaderDataUrl(canvas, headerQuad);
+    const studioCropUrl = cropStudioHeaderDataUrl(pp, headerQuad);
 
     const columnItems =
       dedupedScan.length >= 2
@@ -1351,8 +1448,8 @@ async function runCheck() {
 
     if (scanId !== activeScanId) return;
 
-    const annotatedCanvas = drawMatchOverlay(canvas, box, headerQuad);
-    showCanvasPreview(annotatedCanvas, true);
+    const annotatedCanvas = drawMatchOverlay(pp, box, headerQuad);
+    showCanvasPreview(annotatedCanvas, true, 0.95);
 
     const rawItems = [...columnItems];
     if (!rawItems.some((item) => item.id === targetId)) {
