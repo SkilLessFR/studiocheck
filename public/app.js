@@ -1078,10 +1078,65 @@ function detectColumnBounds(ctx, width, box, headerBox, cellLum) {
   return { left, right, colWidth: right - left + 1 };
 }
 
+function detectIdColumnSpan(ctx, width, height, box, cellLum, u = 1) {
+  const maxHalf = Math.round(width / 11);
+  const cy = Math.max(0, Math.min(height - 1, Math.round(box.cy)));
+  const y0 = Math.max(0, cy - Math.max(2, Math.round(2 * u)));
+  const y1 = Math.min(height - 1, cy + Math.max(2, Math.round(2 * u)));
+  const sampleH = y1 - y0 + 1;
+
+  const x0 = Math.max(0, Math.round(box.cx - maxHalf));
+  const x1 = Math.min(width - 1, Math.round(box.cx + maxHalf));
+  const spanW = x1 - x0 + 1;
+  const block = ctx.getImageData(x0, y0, spanW, sampleH).data;
+
+  const colLumAt = (lx) => {
+    let sum = 0;
+    for (let sy = 0; sy < sampleH; sy++) {
+      const p = (sy * spanW + lx) * 4;
+      sum += (block[p] * 77 + block[p + 1] * 150 + block[p + 2] * 29) >> 8;
+    }
+    return sum / sampleH;
+  };
+
+  // Start outside the digit bounding box so dark digit ink isn't mistaken for a border
+  const startLeft = Math.max(x0, Math.floor(box.x0 - 2 * u)) - x0;
+  const startRight = Math.min(x1, Math.ceil(box.x1 + 2 * u)) - x0;
+  const borderThresh = cellLum * 0.8;
+
+  let left = x0;
+  for (let lx = startLeft; lx >= 0; lx--) {
+    if (colLumAt(lx) < borderThresh) {
+      left = x0 + lx + 1;
+      break;
+    }
+  }
+
+  let right = x1;
+  for (let lx = startRight; lx < spanW; lx++) {
+    if (colLumAt(lx) < borderThresh) {
+      right = x0 + lx - 1;
+      break;
+    }
+  }
+
+  const minW = Math.round(box.boxW * 2.0);
+  const maxW = Math.round(width / 9.5);
+  if (right - left < minW) {
+    left = Math.max(0, Math.round(box.cx - minW / 2));
+    right = Math.min(width - 1, Math.round(box.cx + minW / 2));
+  } else if (right - left > maxW) {
+    left = Math.max(0, Math.round(box.cx - maxW / 2));
+    right = Math.min(width - 1, Math.round(box.cx + maxW / 2));
+  }
+
+  return { left, right };
+}
+
 function traceHeaderQuad(ctx, width, height, box, headerBox, cellLum, u = 1) {
   if (!headerBox) return null;
 
-  const maxHalf = Math.round(width / 10);
+  const idSpan = detectIdColumnSpan(ctx, width, height, box, cellLum, u);
   const startX = Math.max(0, Math.min(width - 1, Math.round(box.cx)));
   const estH = Math.max(8 * u, headerBox.y1 - headerBox.y0 + 1);
   const maxDriftY = Math.max(24 * u, Math.round(estH * 2.5));
@@ -1091,9 +1146,9 @@ function traceHeaderQuad(ctx, width, height, box, headerBox, cellLum, u = 1) {
   const bandY0 = Math.max(0, headerBox.y0 - maxDriftY);
   const bandY1 = Math.min(height - 1, headerBox.y1 + maxDriftY);
   const bandH = bandY1 - bandY0 + 1;
-  const bandX0 = Math.max(0, startX - maxHalf);
-  const bandX1 = Math.min(width - 1, startX + maxHalf);
-  const bandW = bandX1 - bandX0 + 1;
+  const bandX0 = Math.max(0, idSpan.left);
+  const bandX1 = Math.min(width - 1, idSpan.right);
+  const bandW = Math.max(1, bandX1 - bandX0 + 1);
   const data = ctx.getImageData(bandX0, bandY0, bandW, bandH).data;
 
   const isHdr = (lx, ly) => {
