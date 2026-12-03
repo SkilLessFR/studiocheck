@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>StudioCheck — Find Your Studio</title>
+  <meta name="theme-color" content="#0b1120">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/styles.css?v=18">
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <h1>StudioCheck</h1>
+      <p class="subtitle">Upload a photo of the attendance screen to see your studio and queue order.</p>
+    </header>
+
+    <!-- Step 1: Shown only when no ID is saved yet (or when clicking Change) -->
+    <section id="setup-card" class="card" aria-labelledby="setup-heading" hidden>
+      <h2 id="setup-heading" class="card-title">What's the ID you want to check?</h2>
+      <form id="setup-form" novalidate>
+        <div class="field">
+          <label for="user-id">Your ID <span aria-hidden="true">*</span></label>
+          <input
+            type="text"
+            id="user-id"
+            name="id"
+            inputmode="numeric"
+            pattern="\d{2,8}"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            enterkeyhint="done"
+            placeholder="e.g. 14164"
+            aria-describedby="id-help id-error"
+            required
+          >
+          <span id="id-help" class="hint">Saved on this device — you won't be asked again unless you change it.</span>
+          <span id="id-error" class="field-error" role="alert" hidden></span>
+        </div>
+        <button type="submit" class="primary-btn">Save ID</button>
+      </form>
+    </section>
+
+    <!-- Step 2: Shown whenever an ID is saved — uploading a photo checks immediately -->
+    <section id="checker-card" class="card" aria-labelledby="form-heading" hidden>
+      <h2 id="form-heading" class="visually-hidden">Upload attendance photo</h2>
+
+      <div id="saved-id-bar" class="saved-id-bar">
+        <span class="saved-id-text">Checking ID: <strong id="saved-id-value"></strong></span>
+        <button type="button" id="change-id-btn" class="link-btn">Change</button>
+      </div>
+
+      <form id="check-form" novalidate>
+        <div id="upload-field-wrap" class="field">
+          <label for="photo-input">Attendance screen photo <span aria-hidden="true">*</span></label>
+          <div id="dropzone" class="dropzone">
+            <input
+              type="file"
+              id="photo-input"
+              name="photo"
+              accept="image/*"
+              class="visually-hidden"
+              aria-describedby="photo-help photo-error"
+              required
+            >
+            <label for="photo-input" class="dropzone-label">
+              <span class="dropzone-icon" aria-hidden="true">&#128247;</span>
+              <span class="dropzone-title" id="file-name">Choose a photo or drag it here</span>
+              <span class="dropzone-sub">Checks automatically as soon as you upload</span>
+            </label>
+          </div>
+          <span id="photo-error" class="field-error" role="alert" hidden></span>
+        </div>
+
+        <div id="preview-wrap" class="preview-wrap" hidden>
+          <div class="preview-header">
+            <span class="preview-label">Preview <span id="preview-meta" class="preview-meta"></span></span>
+            <button type="button" id="clear-photo" class="link-btn">Remove</button>
+          </div>
+          <img id="preview-img" class="preview-img" alt="Preview of uploaded attendance screen">
+        </div>
+
+        <button type="submit" id="submit-btn" class="primary-btn" hidden>
+          <span class="btn-text">Re-check Photo</span>
+        </button>
+
+        <p id="status-text" class="status-text" aria-live="polite" hidden></p>
+      </form>
+    </section>
+
+    <section id="result-section" class="result-card" aria-live="polite" hidden></section>
+  </main>
+
+  <script type="module" src="/app.js?v=18"></script>
+</body>
+</html>
